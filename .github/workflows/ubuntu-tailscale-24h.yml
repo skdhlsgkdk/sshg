@@ -1,681 +1,1252 @@
-name: Ubuntu SSH via Tailscale (Full 33 Hours Persistent Workspace)
+name: Ubuntu Ultra-Performance Cluster via Tailscale (33h Persistent)
 
 on:
   workflow_dispatch:
+    inputs:
+      runner_arch:
+        description: 'معماری سخت‌افزار (Cobalt 100 ARM64 سریع‌تر است یا x64 استاندارد)'
+        required: true
+        default: 'ubuntu-24.04'
+        type: choice
+        options:
+          - ubuntu-24.04
+          - ubuntu-24.04-arm
+      nodes_json:
+        description: 'تعداد سرور موازی رایگان (هر نود = 4 هسته + 16GB رم)'
+        required: true
+        default: '["1"]'
+        type: choice
+        options:
+          - '["1"]'
+          - '["1","2"]'
+          - '["1","2","3"]'
+          - '["1","2","3","4"]'
+      session_minutes:
+        description: 'مدت زمان هر سشن به دقیقه (حداکثر مجاز 350 دقیقه)'
+        required: true
+        default: '345'
+        type: string
 
 permissions:
   actions: write
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   session-1:
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner_arch || 'ubuntu-24.04' }}
     timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ${{ fromJSON(inputs.nodes_json || '["1"]') }}
 
     steps:
-    - name: Checkout
-      uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
-    - name: Set Up User & Workspace
-      env:
-        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        RUN_ID: ${{ github.run_id }}
-        REPO: ${{ github.repository }}
-      run: |
-        echo "runner:neo_tenet" | sudo chpasswd
-        sudo useradd -m -s /bin/bash Neotenet || true
-        echo "Neotenet:neo_tenet" | sudo chpasswd
-        sudo usermod -aG sudo Neotenet
-        sudo mkdir -p /home/Neotenet/workspace
-        echo "cd /home/Neotenet/workspace" | sudo tee -a /home/Neotenet/.bashrc > /dev/null
-        sudo chown -R Neotenet:Neotenet /home/Neotenet/workspace /home/Neotenet/.bashrc
-        sudo sed -i 's/PasswordAuthentication no/PasswordAuthentication yes/g' /etc/ssh/sshd_config || true
-        echo "PasswordAuthentication yes" | sudo tee /etc/ssh/sshd_config.d/99-password-auth.conf || true
-        sudo systemctl restart ssh || sudo service ssh restart || true
-        
-        # Create stop-all command with delay for proper cancellation
-        sudo bash -c "cat << 'EOF' > /usr/local/bin/stop-all
-        #!/bin/bash
-        echo 'Canceling all sessions and stopping workflow...'
-        curl -s -X POST -H 'Authorization: token $GH_TOKEN' -H 'Accept: application/vnd.github.v3+json' 'https://api.github.com/repos/$REPO/actions/runs/$RUN_ID/cancel'
-        sleep 4
-        sudo pkill -9 -f sleep || true
-        EOF"
-        sudo chmod +x /usr/local/bin/stop-all
+      - name: Extreme Hardware, Storage, RAM & Network Optimization
+        run: |
+          sudo systemctl stop snapd snapd.socket apport fwupd ModemManager unattended-upgrades 2>/dev/null || true
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/share/swift /opt/hostedtoolcache/CodeQL || true
+          sudo docker system prune -af --volumes 2>/dev/null || true
+          sudo apt-get clean
+          sudo mkdir -p /mnt/scratch
+          sudo chmod 1777 /mnt/scratch
 
-    - name: Restore Workspace Data (Initial Repo Backup)
-      run: |
-        if [ -f workspace-backup.tar.gz ]; then
-          echo "Restoring initial backup from Repository file..."
-          sudo tar -xzf workspace-backup.tar.gz -C /home/Neotenet/
-        else
-          echo "No repository backup file found, starting with empty workspace."
-        fi
-        sudo chown -R Neotenet:Neotenet /home/Neotenet/workspace
-
-    - name: Connect Tailscale
-      env:
-        TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
-      run: |
-        curl -fsSL https://tailscale.com/install.sh | sh
-        sudo tailscale up --authkey="$TAILSCALE_AUTHKEY" --hostname="session1-run-${{ github.run_id }}"
-        
-        echo "در حال تثبیت شبکه Tailscale..."
-        sleep 10
-        
-        TS_IP=$(tailscale ip -4)
-        echo "=========================================="
-        echo "SSH Connection Details (Session 1):"
-        echo "IP: $TS_IP"
-        echo "User: Neotenet"
-        echo "Password: neo_tenet"
-        echo "SSH Command: ssh -o ConnectTimeout=10 -o ServerAliveInterval=15 -o StrictHostKeyChecking=no Neotenet@$TS_IP"
-        echo "To stop ALL sessions type: stop-all"
-        echo "To skip to NEXT session type: touch /tmp/skip_timer"
-        echo "=========================================="
-
-    - name: Keep Alive & Live Timer (5.5 Hours)
-      run: |
-        TOTAL_SECONDS=19800
-        while [ $TOTAL_SECONDS -gt 0 ]; do
-          if [ -f /tmp/skip_timer ]; then
-            echo -e "\nSkip signal received! Ending Session 1 and saving backup..."
-            sudo rm -f /tmp/skip_timer
-            break
+          sudo modprobe zram || true
+          if [ -e /sys/block/zram0/disksize ]; then
+            echo zstd | sudo tee /sys/block/zram0/comp_algorithm > /dev/null || true
+            echo 10G | sudo tee /sys/block/zram0/disksize > /dev/null
+            sudo mkswap /dev/zram0 > /dev/null
+            sudo swapon -p 100 /dev/zram0
           fi
-          HOURS=$((TOTAL_SECONDS / 3600))
-          MINS=$(((TOTAL_SECONDS % 3600) / 60))
-          SECS=$((TOTAL_SECONDS % 60))
-          printf "\rTime remaining in Session 1: %02d:%02d:%02d" $HOURS $MINS $SECS
-          sleep 5
-          TOTAL_SECONDS=$((TOTAL_SECONDS - 5))
-        done
 
-    - name: Backup Workspace
-      if: always()
-      run: |
-        cd /home/Neotenet
-        sudo tar -czf /tmp/workspace-backup.tar.gz workspace/ || true
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq zstd tmux ethtool libjemalloc2 > /dev/null
 
-    - name: Upload Workspace Artifact
-      if: always()
-      uses: actions/upload-artifact@v4
-      with:
-        name: workspace-backup-s1
-        path: /tmp/workspace-backup.tar.gz
-        retention-days: 1
+          JEMALLOC_PATH=$(find /usr/lib -name 'libjemalloc.so.2' 2>/dev/null | head -n 1)
+          if [ -n "$JEMALLOC_PATH" ]; then
+            echo "LD_PRELOAD=$JEMALLOC_PATH" | sudo tee -a /etc/environment > /dev/null
+          fi
+          cat << 'EOF' | sudo tee -a /etc/environment > /dev/null
+          PYTHONUNBUFFERED=1
+          PYTHONDONTWRITEBYTECODE=1
+          PYTHONOPTIMIZE=1
+          UV_THREADPOOL_SIZE=16
+          EOF
 
-    - name: Cleanup Tailscale Node
-      if: always()
-      run: |
-        sudo tailscale logout || true
+          cat << 'EOF' | sudo tee /etc/sysctl.d/99-ultra-perf.conf > /dev/null
+          net.core.default_qdisc = fq
+          net.ipv4.tcp_congestion_control = bbr
+          net.core.rmem_max = 67108864
+          net.core.wmem_max = 67108864
+          net.core.rmem_default = 1048576
+          net.core.wmem_default = 1048576
+          net.core.optmem_max = 65536
+          net.ipv4.tcp_rmem = 4096 131072 67108864
+          net.ipv4.tcp_wmem = 4096 131072 67108864
+          net.ipv4.udp_rmem_min = 16384
+          net.ipv4.udp_wmem_min = 16384
+          net.core.somaxconn = 65535
+          net.core.netdev_max_backlog = 65536
+          net.core.netdev_budget = 600
+          net.core.netdev_budget_usecs = 8000
+          net.ipv4.tcp_max_syn_backlog = 32768
+          net.ipv4.ip_local_port_range = 1024 65535
+          net.ipv4.tcp_tw_reuse = 1
+          net.ipv4.tcp_fin_timeout = 10
+          net.ipv4.tcp_keepalive_time = 60
+          net.ipv4.tcp_keepalive_intvl = 10
+          net.ipv4.tcp_keepalive_probes = 6
+          net.ipv4.tcp_fastopen = 3
+          net.ipv4.tcp_mtu_probing = 1
+          net.ipv4.tcp_slow_start_after_idle = 0
+          net.ipv4.tcp_notsent_lowat = 16384
+          net.ipv4.tcp_window_scaling = 1
+          net.ipv4.tcp_sack = 1
+          net.ipv4.tcp_no_metrics_save = 1
+          net.ipv4.neigh.default.gc_thresh1 = 4096
+          net.ipv4.neigh.default.gc_thresh2 = 8192
+          net.ipv4.neigh.default.gc_thresh3 = 16384
+          vm.swappiness = 100
+          vm.page-cluster = 0
+          vm.vfs_cache_pressure = 50
+          vm.dirty_ratio = 10
+          vm.dirty_background_ratio = 3
+          vm.min_free_kbytes = 131072
+          fs.file-max = 2097152
+          fs.nr_open = 2097152
+          fs.inotify.max_user_watches = 524288
+          fs.inotify.max_user_instances = 8192
+          EOF
+          sudo sysctl --system > /dev/null
+
+          IFACE=$(ip route show default | awk '/default/ {print $5; exit}')
+          if [ -n "$IFACE" ]; then
+            sudo ethtool -G "$IFACE" rx 4096 tx 4096 2>/dev/null || true
+            sudo ethtool -K "$IFACE" gro on gso on tso on rx-checksumming on tx-checksumming on 2>/dev/null || true
+            sudo tc qdisc replace dev "$IFACE" root fq 2>/dev/null || true
+          fi
+
+          printf "* soft nofile 1048576\n* hard nofile 1048576\nroot soft nofile 1048576\nroot hard nofile 1048576\n" | sudo tee /etc/security/limits.d/99-nofile.conf > /dev/null
+          sudo mkdir -p /etc/systemd/resolved.conf.d
+          printf "[Resolve]\nDNS=1.1.1.1 8.8.8.8\nFallbackDNS=1.0.0.1 8.8.4.4\nCache=yes\nDNSStubListener=yes\n" | sudo tee /etc/systemd/resolved.conf.d/dns.conf > /dev/null
+          sudo systemctl restart systemd-resolved || true
+
+      - name: Set Up User, RAM-Disk & Priority Wrapper
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ github.run_id }}
+          REPO: ${{ github.repository }}
+          SSH_PASSWORD: ${{ secrets.SSH_PASSWORD }}
+        run: |
+          PASS="${SSH_PASSWORD:-neo_tenet}"
+          echo "runner:$PASS" | sudo chpasswd
+          sudo useradd -m -s /bin/bash Neotenet || true
+          echo "Neotenet:$PASS" | sudo chpasswd
+          sudo usermod -aG sudo Neotenet
+          echo "Neotenet ALL=(ALL) NOPASSWD:ALL" | sudo tee /etc/sudoers.d/neotenet > /dev/null
+          sudo chmod 0440 /etc/sudoers.d/neotenet
+
+          sudo mkdir -p /home/Neotenet/workspace/ramdisk
+          sudo mount -t tmpfs -o size=6G,mode=1777 tmpfs /home/Neotenet/workspace/ramdisk
+          ln -sfn /mnt/scratch /home/Neotenet/workspace/scratch
+
+          echo "cd /home/Neotenet/workspace" | sudo tee -a /home/Neotenet/.bashrc > /dev/null
+          sudo chown -R Neotenet:Neotenet /home/Neotenet/workspace /home/Neotenet/.bashrc /mnt/scratch
+          sudo sed -i 's/PasswordAuthentication no/PasswordAuthentication yes/g' /etc/ssh/sshd_config || true
+          echo "PasswordAuthentication yes" | sudo tee /etc/ssh/sshd_config.d/99-password-auth.conf > /dev/null
+          sudo systemctl restart ssh || sudo service ssh restart || true
+
+          sudo bash -c 'cat << "EOF" > /usr/local/bin/run-bot
+          #!/bin/bash
+          exec sudo nice -n -10 ionice -c 1 -n 0 sudo -u Neotenet -E "$@"
+          EOF'
+          sudo chmod +x /usr/local/bin/run-bot
+
+          sudo bash -c "cat << 'EOF' > /usr/local/bin/stop-all
+          #!/bin/bash
+          echo 'Canceling all sessions and stopping workflow...'
+          curl -s -X POST -H 'Authorization: token $GH_TOKEN' -H 'Accept: application/vnd.github.v3+json' 'https://api.github.com/repos/$REPO/actions/runs/$RUN_ID/cancel'
+          sleep 3
+          sudo pkill -9 -f sleep || true
+          EOF"
+          sudo chmod +x /usr/local/bin/stop-all
+
+      - name: Restore Initial Workspace Data
+        run: |
+          if [ -f workspace-backup.tar.gz ]; then
+            sudo tar -xzf workspace-backup.tar.gz -C /home/Neotenet/
+          fi
+          sudo chown -R Neotenet:Neotenet /home/Neotenet/workspace
+
+      - name: Connect Tailscale
+        env:
+          TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+        run: |
+          curl -fsSL https://tailscale.com/install.sh | sh > /dev/null
+          sudo tailscale up --authkey="$TAILSCALE_AUTHKEY" --hostname="s1-n${{ matrix.node }}-${{ github.run_id }}" --accept-dns=false --ssh
+          sleep 4
+          TS_IP=$(tailscale ip -4)
+          echo "=========================================="
+          echo "Session 1 | Node ${{ matrix.node }} Ready"
+          echo "IP: $TS_IP"
+          echo "SSH: ssh -o ConnectTimeout=10 -o ServerAliveInterval=15 -o StrictHostKeyChecking=no Neotenet@$TS_IP"
+          echo "Place your script at /home/Neotenet/workspace/run.sh for auto-execution in Sessions 2-6."
+          echo "=========================================="
+
+      - name: Keep Alive & Live Timer
+        env:
+          MINS_LIMIT: ${{ inputs.session_minutes || '345' }}
+        run: |
+          TOTAL_SECONDS=$((MINS_LIMIT * 60))
+          while [ $TOTAL_SECONDS -gt 0 ]; do
+            if [ -f /tmp/skip_timer ]; then
+              sudo rm -f /tmp/skip_timer
+              break
+            fi
+            HOURS=$((TOTAL_SECONDS / 3600))
+            MINS=$(((TOTAL_SECONDS % 3600) / 60))
+            echo "Session 1 (Node ${{ matrix.node }}) remaining: ${HOURS}h ${MINS}m"
+            sleep 60
+            TOTAL_SECONDS=$((TOTAL_SECONDS - 60))
+          done
+
+      - name: Backup Workspace (Multi-Core zstd Fast)
+        if: always()
+        run: |
+          cd /home/Neotenet
+          sudo tar -I 'zstd -T0 -1' \
+            --exclude='workspace/ramdisk/*' \
+            --exclude='workspace/scratch/*' \
+            --exclude='workspace/downloads/*' \
+            --exclude='workspace/tmp/*' \
+            --exclude='workspace/__pycache__' \
+            -cf /tmp/workspace-backup.tar.zst workspace/ || true
+
+      - name: Upload Workspace Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: workspace-backup-s1-node-${{ matrix.node }}
+          path: /tmp/workspace-backup.tar.zst
+          retention-days: 1
+
+      - name: Cleanup Tailscale Node
+        if: always()
+        run: |
+          sudo tailscale logout || true
 
   session-2:
     needs: session-1
     if: ${{ !cancelled() }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner_arch || 'ubuntu-24.04' }}
     timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ${{ fromJSON(inputs.nodes_json || '["1"]') }}
 
     steps:
-    - name: Checkout
-      uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
-    - name: Set Up User
-      env:
-        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        RUN_ID: ${{ github.run_id }}
-        REPO: ${{ github.repository }}
-      run: |
-        echo "runner:neo_tenet" | sudo chpasswd
-        sudo useradd -m -s /bin/bash Neotenet || true
-        echo "Neotenet:neo_tenet" | sudo chpasswd
-        sudo usermod -aG sudo Neotenet
-        sudo mkdir -p /home/Neotenet/workspace
-        echo "cd /home/Neotenet/workspace" | sudo tee -a /home/Neotenet/.bashrc > /dev/null
-        sudo chown -R Neotenet:Neotenet /home/Neotenet/workspace /home/Neotenet/.bashrc
-        sudo sed -i 's/PasswordAuthentication no/PasswordAuthentication yes/g' /etc/ssh/sshd_config || true
-        echo "PasswordAuthentication yes" | sudo tee /etc/ssh/sshd_config.d/99-password-auth.conf || true
-        sudo systemctl restart ssh || sudo service ssh restart || true
-
-        sudo bash -c "cat << 'EOF' > /usr/local/bin/stop-all
-        #!/bin/bash
-        echo 'Canceling all sessions and stopping workflow...'
-        curl -s -X POST -H 'Authorization: token $GH_TOKEN' -H 'Accept: application/vnd.github.v3+json' 'https://api.github.com/repos/$REPO/actions/runs/$RUN_ID/cancel'
-        sleep 4
-        sudo pkill -9 -f sleep || true
-        EOF"
-        sudo chmod +x /usr/local/bin/stop-all
-
-    - name: Download Workspace Artifact
-      uses: actions/download-artifact@v4
-      continue-on-error: true
-      with:
-        name: workspace-backup-s1
-        path: /tmp/
-
-    - name: Restore Workspace Data
-      run: |
-        if [ -f /tmp/workspace-backup.tar.gz ]; then
-          echo "Restoring backup from Session 1..."
-          sudo tar -xzf /tmp/workspace-backup.tar.gz -C /home/Neotenet/
-          sudo rm /tmp/workspace-backup.tar.gz
-        elif [ -f workspace-backup.tar.gz ]; then
-          echo "Restoring initial backup from Repository file..."
-          sudo tar -xzf workspace-backup.tar.gz -C /home/Neotenet/
-        else
-          echo "No backup file found, starting with empty workspace."
-        fi
-        sudo chown -R Neotenet:Neotenet /home/Neotenet/workspace
-
-    - name: Connect Tailscale
-      env:
-        TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
-      run: |
-        curl -fsSL https://tailscale.com/install.sh | sh
-        sudo tailscale up --authkey="$TAILSCALE_AUTHKEY" --hostname="session2-run-${{ github.run_id }}"
-        
-        echo "در حال تثبیت شبکه Tailscale..."
-        sleep 10
-        
-        TS_IP=$(tailscale ip -4)
-        echo "=========================================="
-        echo "SSH Connection Details (Session 2):"
-        echo "IP: $TS_IP"
-        echo "User: Neotenet"
-        echo "Password: neo_tenet"
-        echo "SSH Command: ssh -o ConnectTimeout=10 -o ServerAliveInterval=15 -o StrictHostKeyChecking=no Neotenet@$TS_IP"
-        echo "To stop ALL sessions type: stop-all"
-        echo "To skip to NEXT session type: touch /tmp/skip_timer"
-        echo "=========================================="
-
-    - name: Keep Alive & Live Timer (5.5 Hours)
-      run: |
-        TOTAL_SECONDS=19800
-        while [ $TOTAL_SECONDS -gt 0 ]; do
-          if [ -f /tmp/skip_timer ]; then
-            echo -e "\nSkip signal received! Ending Session 2 and saving backup..."
-            sudo rm -f /tmp/skip_timer
-            break
+      - name: Extreme Hardware, Storage, RAM & Network Optimization
+        run: |
+          sudo systemctl stop snapd snapd.socket apport fwupd ModemManager unattended-upgrades 2>/dev/null || true
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/share/swift /opt/hostedtoolcache/CodeQL || true
+          sudo docker system prune -af --volumes 2>/dev/null || true
+          sudo apt-get clean
+          sudo mkdir -p /mnt/scratch
+          sudo chmod 1777 /mnt/scratch
+          sudo modprobe zram || true
+          if [ -e /sys/block/zram0/disksize ]; then
+            echo zstd | sudo tee /sys/block/zram0/comp_algorithm > /dev/null || true
+            echo 10G | sudo tee /sys/block/zram0/disksize > /dev/null
+            sudo mkswap /dev/zram0 > /dev/null
+            sudo swapon -p 100 /dev/zram0
           fi
-          HOURS=$((TOTAL_SECONDS / 3600))
-          MINS=$(((TOTAL_SECONDS % 3600) / 60))
-          SECS=$((TOTAL_SECONDS % 60))
-          printf "\rTime remaining in Session 2: %02d:%02d:%02d" $HOURS $MINS $SECS
-          sleep 5
-          TOTAL_SECONDS=$((TOTAL_SECONDS - 5))
-        done
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq zstd tmux ethtool libjemalloc2 > /dev/null
+          JEMALLOC_PATH=$(find /usr/lib -name 'libjemalloc.so.2' 2>/dev/null | head -n 1)
+          [ -n "$JEMALLOC_PATH" ] && echo "LD_PRELOAD=$JEMALLOC_PATH" | sudo tee -a /etc/environment > /dev/null
+          printf "PYTHONUNBUFFERED=1\nPYTHONDONTWRITEBYTECODE=1\nPYTHONOPTIMIZE=1\nUV_THREADPOOL_SIZE=16\n" | sudo tee -a /etc/environment > /dev/null
+          cat << 'EOF' | sudo tee /etc/sysctl.d/99-ultra-perf.conf > /dev/null
+          net.core.default_qdisc = fq
+          net.ipv4.tcp_congestion_control = bbr
+          net.core.rmem_max = 67108864
+          net.core.wmem_max = 67108864
+          net.core.rmem_default = 1048576
+          net.core.wmem_default = 1048576
+          net.core.optmem_max = 65536
+          net.ipv4.tcp_rmem = 4096 131072 67108864
+          net.ipv4.tcp_wmem = 4096 131072 67108864
+          net.ipv4.udp_rmem_min = 16384
+          net.ipv4.udp_wmem_min = 16384
+          net.core.somaxconn = 65535
+          net.core.netdev_max_backlog = 65536
+          net.core.netdev_budget = 600
+          net.core.netdev_budget_usecs = 8000
+          net.ipv4.tcp_max_syn_backlog = 32768
+          net.ipv4.ip_local_port_range = 1024 65535
+          net.ipv4.tcp_tw_reuse = 1
+          net.ipv4.tcp_fin_timeout = 10
+          net.ipv4.tcp_keepalive_time = 60
+          net.ipv4.tcp_keepalive_intvl = 10
+          net.ipv4.tcp_keepalive_probes = 6
+          net.ipv4.tcp_fastopen = 3
+          net.ipv4.tcp_mtu_probing = 1
+          net.ipv4.tcp_slow_start_after_idle = 0
+          net.ipv4.tcp_notsent_lowat = 16384
+          net.ipv4.tcp_window_scaling = 1
+          net.ipv4.tcp_sack = 1
+          net.ipv4.tcp_no_metrics_save = 1
+          net.ipv4.neigh.default.gc_thresh1 = 4096
+          net.ipv4.neigh.default.gc_thresh2 = 8192
+          net.ipv4.neigh.default.gc_thresh3 = 16384
+          vm.swappiness = 100
+          vm.page-cluster = 0
+          vm.vfs_cache_pressure = 50
+          vm.dirty_ratio = 10
+          vm.dirty_background_ratio = 3
+          vm.min_free_kbytes = 131072
+          fs.file-max = 2097152
+          fs.nr_open = 2097152
+          fs.inotify.max_user_watches = 524288
+          fs.inotify.max_user_instances = 8192
+          EOF
+          sudo sysctl --system > /dev/null
+          IFACE=$(ip route show default | awk '/default/ {print $5; exit}')
+          if [ -n "$IFACE" ]; then
+            sudo ethtool -G "$IFACE" rx 4096 tx 4096 2>/dev/null || true
+            sudo ethtool -K "$IFACE" gro on gso on tso on rx-checksumming on tx-checksumming on 2>/dev/null || true
+            sudo tc qdisc replace dev "$IFACE" root fq 2>/dev/null || true
+          fi
+          printf "* soft nofile 1048576\n* hard nofile 1048576\nroot soft nofile 1048576\nroot hard nofile 1048576\n" | sudo tee /etc/security/limits.d/99-nofile.conf > /dev/null
+          sudo mkdir -p /etc/systemd/resolved.conf.d
+          printf "[Resolve]\nDNS=1.1.1.1 8.8.8.8\nFallbackDNS=1.0.0.1 8.8.4.4\nCache=yes\nDNSStubListener=yes\n" | sudo tee /etc/systemd/resolved.conf.d/dns.conf > /dev/null
+          sudo systemctl restart systemd-resolved || true
 
-    - name: Backup Workspace
-      if: always()
-      run: |
-        cd /home/Neotenet
-        sudo tar -czf /tmp/workspace-backup.tar.gz workspace/ || true
+      - name: Set Up User, RAM-Disk & Priority Wrapper
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ github.run_id }}
+          REPO: ${{ github.repository }}
+          SSH_PASSWORD: ${{ secrets.SSH_PASSWORD }}
+        run: |
+          PASS="${SSH_PASSWORD:-neo_tenet}"
+          echo "runner:$PASS" | sudo chpasswd
+          sudo useradd -m -s /bin/bash Neotenet || true
+          echo "Neotenet:$PASS" | sudo chpasswd
+          sudo usermod -aG sudo Neotenet
+          echo "Neotenet ALL=(ALL) NOPASSWD:ALL" | sudo tee /etc/sudoers.d/neotenet > /dev/null
+          sudo chmod 0440 /etc/sudoers.d/neotenet
+          sudo mkdir -p /home/Neotenet/workspace/ramdisk
+          sudo mount -t tmpfs -o size=6G,mode=1777 tmpfs /home/Neotenet/workspace/ramdisk
+          ln -sfn /mnt/scratch /home/Neotenet/workspace/scratch
+          echo "cd /home/Neotenet/workspace" | sudo tee -a /home/Neotenet/.bashrc > /dev/null
+          sudo chown -R Neotenet:Neotenet /home/Neotenet/workspace /home/Neotenet/.bashrc /mnt/scratch
+          sudo sed -i 's/PasswordAuthentication no/PasswordAuthentication yes/g' /etc/ssh/sshd_config || true
+          echo "PasswordAuthentication yes" | sudo tee /etc/ssh/sshd_config.d/99-password-auth.conf > /dev/null
+          sudo systemctl restart ssh || sudo service ssh restart || true
+          sudo bash -c 'cat << "EOF" > /usr/local/bin/run-bot
+          #!/bin/bash
+          exec sudo nice -n -10 ionice -c 1 -n 0 sudo -u Neotenet -E "$@"
+          EOF'
+          sudo chmod +x /usr/local/bin/run-bot
+          sudo bash -c "cat << 'EOF' > /usr/local/bin/stop-all
+          #!/bin/bash
+          curl -s -X POST -H 'Authorization: token $GH_TOKEN' -H 'Accept: application/vnd.github.v3+json' 'https://api.github.com/repos/$REPO/actions/runs/$RUN_ID/cancel'
+          sleep 3
+          sudo pkill -9 -f sleep || true
+          EOF"
+          sudo chmod +x /usr/local/bin/stop-all
 
-    - name: Upload Workspace Artifact
-      if: always()
-      uses: actions/upload-artifact@v4
-      with:
-        name: workspace-backup-s2
-        path: /tmp/workspace-backup.tar.gz
-        retention-days: 1
+      - name: Download Workspace Artifact
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: workspace-backup-s1-node-${{ matrix.node }}
+          path: /tmp/
 
-    - name: Cleanup Tailscale Node
-      if: always()
-      run: |
-        sudo tailscale logout || true
+      - name: Restore Workspace Data & Auto-Run run.sh
+        env:
+          NODE_ID: ${{ matrix.node }}
+        run: |
+          if [ -f /tmp/workspace-backup.tar.zst ]; then
+            sudo tar -I 'zstd -d' -xf /tmp/workspace-backup.tar.zst -C /home/Neotenet/
+            sudo rm -f /tmp/workspace-backup.tar.zst
+          elif [ -f workspace-backup.tar.gz ]; then
+            sudo tar -xzf workspace-backup.tar.gz -C /home/Neotenet/
+          fi
+          sudo chown -R Neotenet:Neotenet /home/Neotenet/workspace
+          if [ -f /home/Neotenet/workspace/run.sh ]; then
+            sudo sed -i 's/\r$//' /home/Neotenet/workspace/run.sh
+            sudo chmod +x /home/Neotenet/workspace/run.sh
+            sudo -u Neotenet tmux new-session -d -s bot "NODE_ID=$NODE_ID /usr/local/bin/run-bot bash -c 'cd /home/Neotenet/workspace && ./run.sh >> /home/Neotenet/workspace/run.log 2>&1'"
+            echo "Auto-started /home/Neotenet/workspace/run.sh inside tmux session 'bot'."
+          fi
+
+      - name: Connect Tailscale
+        env:
+          TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+        run: |
+          curl -fsSL https://tailscale.com/install.sh | sh > /dev/null
+          sudo tailscale up --authkey="$TAILSCALE_AUTHKEY" --hostname="s2-n${{ matrix.node }}-${{ github.run_id }}" --accept-dns=false --ssh
+          sleep 4
+          TS_IP=$(tailscale ip -4)
+          echo "Session 2 | Node ${{ matrix.node }} IP: $TS_IP"
+
+      - name: Keep Alive & Live Timer
+        env:
+          MINS_LIMIT: ${{ inputs.session_minutes || '345' }}
+        run: |
+          TOTAL_SECONDS=$((MINS_LIMIT * 60))
+          while [ $TOTAL_SECONDS -gt 0 ]; do
+            if [ -f /tmp/skip_timer ]; then
+              sudo rm -f /tmp/skip_timer
+              break
+            fi
+            HOURS=$((TOTAL_SECONDS / 3600))
+            MINS=$(((TOTAL_SECONDS % 3600) / 60))
+            echo "Session 2 (Node ${{ matrix.node }}) remaining: ${HOURS}h ${MINS}m"
+            sleep 60
+            TOTAL_SECONDS=$((TOTAL_SECONDS - 60))
+          done
+
+      - name: Backup Workspace (Multi-Core zstd Fast)
+        if: always()
+        run: |
+          cd /home/Neotenet
+          sudo tar -I 'zstd -T0 -1' \
+            --exclude='workspace/ramdisk/*' \
+            --exclude='workspace/scratch/*' \
+            --exclude='workspace/downloads/*' \
+            --exclude='workspace/tmp/*' \
+            --exclude='workspace/__pycache__' \
+            -cf /tmp/workspace-backup.tar.zst workspace/ || true
+
+      - name: Upload Workspace Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: workspace-backup-s2-node-${{ matrix.node }}
+          path: /tmp/workspace-backup.tar.zst
+          retention-days: 1
+
+      - name: Cleanup Tailscale Node
+        if: always()
+        run: |
+          sudo tailscale logout || true
 
   session-3:
     needs: session-2
     if: ${{ !cancelled() }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner_arch || 'ubuntu-24.04' }}
     timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ${{ fromJSON(inputs.nodes_json || '["1"]') }}
 
     steps:
-    - name: Checkout
-      uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
-    - name: Set Up User
-      env:
-        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        RUN_ID: ${{ github.run_id }}
-        REPO: ${{ github.repository }}
-      run: |
-        echo "runner:neo_tenet" | sudo chpasswd
-        sudo useradd -m -s /bin/bash Neotenet || true
-        echo "Neotenet:neo_tenet" | sudo chpasswd
-        sudo usermod -aG sudo Neotenet
-        sudo mkdir -p /home/Neotenet/workspace
-        echo "cd /home/Neotenet/workspace" | sudo tee -a /home/Neotenet/.bashrc > /dev/null
-        sudo chown -R Neotenet:Neotenet /home/Neotenet/workspace /home/Neotenet/.bashrc
-        sudo sed -i 's/PasswordAuthentication no/PasswordAuthentication yes/g' /etc/ssh/sshd_config || true
-        echo "PasswordAuthentication yes" | sudo tee /etc/ssh/sshd_config.d/99-password-auth.conf || true
-        sudo systemctl restart ssh || sudo service ssh restart || true
-
-        sudo bash -c "cat << 'EOF' > /usr/local/bin/stop-all
-        #!/bin/bash
-        echo 'Canceling all sessions and stopping workflow...'
-        curl -s -X POST -H 'Authorization: token $GH_TOKEN' -H 'Accept: application/vnd.github.v3+json' 'https://api.github.com/repos/$REPO/actions/runs/$RUN_ID/cancel'
-        sleep 4
-        sudo pkill -9 -f sleep || true
-        EOF"
-        sudo chmod +x /usr/local/bin/stop-all
-
-    - name: Download Workspace Artifact
-      uses: actions/download-artifact@v4
-      continue-on-error: true
-      with:
-        name: workspace-backup-s2
-        path: /tmp/
-
-    - name: Restore Workspace Data
-      run: |
-        if [ -f /tmp/workspace-backup.tar.gz ]; then
-          echo "Restoring backup from Session 2..."
-          sudo tar -xzf /tmp/workspace-backup.tar.gz -C /home/Neotenet/
-          sudo rm /tmp/workspace-backup.tar.gz
-        elif [ -f workspace-backup.tar.gz ]; then
-          echo "Restoring initial backup from Repository file..."
-          sudo tar -xzf workspace-backup.tar.gz -C /home/Neotenet/
-        else
-          echo "No backup file found, starting with empty workspace."
-        fi
-        sudo chown -R Neotenet:Neotenet /home/Neotenet/workspace
-
-    - name: Connect Tailscale
-      env:
-        TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
-      run: |
-        curl -fsSL https://tailscale.com/install.sh | sh
-        sudo tailscale up --authkey="$TAILSCALE_AUTHKEY" --hostname="session3-run-${{ github.run_id }}"
-        
-        echo "در حال تثبیت شبکه Tailscale..."
-        sleep 10
-        
-        TS_IP=$(tailscale ip -4)
-        echo "=========================================="
-        echo "SSH Connection Details (Session 3):"
-        echo "IP: $TS_IP"
-        echo "User: Neotenet"
-        echo "Password: neo_tenet"
-        echo "SSH Command: ssh -o ConnectTimeout=10 -o ServerAliveInterval=15 -o StrictHostKeyChecking=no Neotenet@$TS_IP"
-        echo "To stop ALL sessions type: stop-all"
-        echo "To skip to NEXT session type: touch /tmp/skip_timer"
-        echo "=========================================="
-
-    - name: Keep Alive & Live Timer (5.5 Hours)
-      run: |
-        TOTAL_SECONDS=19800
-        while [ $TOTAL_SECONDS -gt 0 ]; do
-          if [ -f /tmp/skip_timer ]; then
-            echo -e "\nSkip signal received! Ending Session 3 and saving backup..."
-            sudo rm -f /tmp/skip_timer
-            break
+      - name: Extreme Hardware, Storage, RAM & Network Optimization
+        run: |
+          sudo systemctl stop snapd snapd.socket apport fwupd ModemManager unattended-upgrades 2>/dev/null || true
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/share/swift /opt/hostedtoolcache/CodeQL || true
+          sudo docker system prune -af --volumes 2>/dev/null || true
+          sudo apt-get clean
+          sudo mkdir -p /mnt/scratch
+          sudo chmod 1777 /mnt/scratch
+          sudo modprobe zram || true
+          if [ -e /sys/block/zram0/disksize ]; then
+            echo zstd | sudo tee /sys/block/zram0/comp_algorithm > /dev/null || true
+            echo 10G | sudo tee /sys/block/zram0/disksize > /dev/null
+            sudo mkswap /dev/zram0 > /dev/null
+            sudo swapon -p 100 /dev/zram0
           fi
-          HOURS=$((TOTAL_SECONDS / 3600))
-          MINS=$(((TOTAL_SECONDS % 3600) / 60))
-          SECS=$((TOTAL_SECONDS % 60))
-          printf "\rTime remaining in Session 3: %02d:%02d:%02d" $HOURS $MINS $SECS
-          sleep 5
-          TOTAL_SECONDS=$((TOTAL_SECONDS - 5))
-        done
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq zstd tmux ethtool libjemalloc2 > /dev/null
+          JEMALLOC_PATH=$(find /usr/lib -name 'libjemalloc.so.2' 2>/dev/null | head -n 1)
+          [ -n "$JEMALLOC_PATH" ] && echo "LD_PRELOAD=$JEMALLOC_PATH" | sudo tee -a /etc/environment > /dev/null
+          printf "PYTHONUNBUFFERED=1\nPYTHONDONTWRITEBYTECODE=1\nPYTHONOPTIMIZE=1\nUV_THREADPOOL_SIZE=16\n" | sudo tee -a /etc/environment > /dev/null
+          cat << 'EOF' | sudo tee /etc/sysctl.d/99-ultra-perf.conf > /dev/null
+          net.core.default_qdisc = fq
+          net.ipv4.tcp_congestion_control = bbr
+          net.core.rmem_max = 67108864
+          net.core.wmem_max = 67108864
+          net.core.rmem_default = 1048576
+          net.core.wmem_default = 1048576
+          net.core.optmem_max = 65536
+          net.ipv4.tcp_rmem = 4096 131072 67108864
+          net.ipv4.tcp_wmem = 4096 131072 67108864
+          net.ipv4.udp_rmem_min = 16384
+          net.ipv4.udp_wmem_min = 16384
+          net.core.somaxconn = 65535
+          net.core.netdev_max_backlog = 65536
+          net.core.netdev_budget = 600
+          net.core.netdev_budget_usecs = 8000
+          net.ipv4.tcp_max_syn_backlog = 32768
+          net.ipv4.ip_local_port_range = 1024 65535
+          net.ipv4.tcp_tw_reuse = 1
+          net.ipv4.tcp_fin_timeout = 10
+          net.ipv4.tcp_keepalive_time = 60
+          net.ipv4.tcp_keepalive_intvl = 10
+          net.ipv4.tcp_keepalive_probes = 6
+          net.ipv4.tcp_fastopen = 3
+          net.ipv4.tcp_mtu_probing = 1
+          net.ipv4.tcp_slow_start_after_idle = 0
+          net.ipv4.tcp_notsent_lowat = 16384
+          net.ipv4.tcp_window_scaling = 1
+          net.ipv4.tcp_sack = 1
+          net.ipv4.tcp_no_metrics_save = 1
+          net.ipv4.neigh.default.gc_thresh1 = 4096
+          net.ipv4.neigh.default.gc_thresh2 = 8192
+          net.ipv4.neigh.default.gc_thresh3 = 16384
+          vm.swappiness = 100
+          vm.page-cluster = 0
+          vm.vfs_cache_pressure = 50
+          vm.dirty_ratio = 10
+          vm.dirty_background_ratio = 3
+          vm.min_free_kbytes = 131072
+          fs.file-max = 2097152
+          fs.nr_open = 2097152
+          fs.inotify.max_user_watches = 524288
+          fs.inotify.max_user_instances = 8192
+          EOF
+          sudo sysctl --system > /dev/null
+          IFACE=$(ip route show default | awk '/default/ {print $5; exit}')
+          if [ -n "$IFACE" ]; then
+            sudo ethtool -G "$IFACE" rx 4096 tx 4096 2>/dev/null || true
+            sudo ethtool -K "$IFACE" gro on gso on tso on rx-checksumming on tx-checksumming on 2>/dev/null || true
+            sudo tc qdisc replace dev "$IFACE" root fq 2>/dev/null || true
+          fi
+          printf "* soft nofile 1048576\n* hard nofile 1048576\nroot soft nofile 1048576\nroot hard nofile 1048576\n" | sudo tee /etc/security/limits.d/99-nofile.conf > /dev/null
+          sudo mkdir -p /etc/systemd/resolved.conf.d
+          printf "[Resolve]\nDNS=1.1.1.1 8.8.8.8\nFallbackDNS=1.0.0.1 8.8.4.4\nCache=yes\nDNSStubListener=yes\n" | sudo tee /etc/systemd/resolved.conf.d/dns.conf > /dev/null
+          sudo systemctl restart systemd-resolved || true
 
-    - name: Backup Workspace
-      if: always()
-      run: |
-        cd /home/Neotenet
-        sudo tar -czf /tmp/workspace-backup.tar.gz workspace/ || true
+      - name: Set Up User, RAM-Disk & Priority Wrapper
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ github.run_id }}
+          REPO: ${{ github.repository }}
+          SSH_PASSWORD: ${{ secrets.SSH_PASSWORD }}
+        run: |
+          PASS="${SSH_PASSWORD:-neo_tenet}"
+          echo "runner:$PASS" | sudo chpasswd
+          sudo useradd -m -s /bin/bash Neotenet || true
+          echo "Neotenet:$PASS" | sudo chpasswd
+          sudo usermod -aG sudo Neotenet
+          echo "Neotenet ALL=(ALL) NOPASSWD:ALL" | sudo tee /etc/sudoers.d/neotenet > /dev/null
+          sudo chmod 0440 /etc/sudoers.d/neotenet
+          sudo mkdir -p /home/Neotenet/workspace/ramdisk
+          sudo mount -t tmpfs -o size=6G,mode=1777 tmpfs /home/Neotenet/workspace/ramdisk
+          ln -sfn /mnt/scratch /home/Neotenet/workspace/scratch
+          echo "cd /home/Neotenet/workspace" | sudo tee -a /home/Neotenet/.bashrc > /dev/null
+          sudo chown -R Neotenet:Neotenet /home/Neotenet/workspace /home/Neotenet/.bashrc /mnt/scratch
+          sudo sed -i 's/PasswordAuthentication no/PasswordAuthentication yes/g' /etc/ssh/sshd_config || true
+          echo "PasswordAuthentication yes" | sudo tee /etc/ssh/sshd_config.d/99-password-auth.conf > /dev/null
+          sudo systemctl restart ssh || sudo service ssh restart || true
+          sudo bash -c 'cat << "EOF" > /usr/local/bin/run-bot
+          #!/bin/bash
+          exec sudo nice -n -10 ionice -c 1 -n 0 sudo -u Neotenet -E "$@"
+          EOF'
+          sudo chmod +x /usr/local/bin/run-bot
+          sudo bash -c "cat << 'EOF' > /usr/local/bin/stop-all
+          #!/bin/bash
+          curl -s -X POST -H 'Authorization: token $GH_TOKEN' -H 'Accept: application/vnd.github.v3+json' 'https://api.github.com/repos/$REPO/actions/runs/$RUN_ID/cancel'
+          sleep 3
+          sudo pkill -9 -f sleep || true
+          EOF"
+          sudo chmod +x /usr/local/bin/stop-all
 
-    - name: Upload Workspace Artifact
-      if: always()
-      uses: actions/upload-artifact@v4
-      with:
-        name: workspace-backup-s3
-        path: /tmp/workspace-backup.tar.gz
-        retention-days: 1
+      - name: Download Workspace Artifact
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: workspace-backup-s2-node-${{ matrix.node }}
+          path: /tmp/
 
-    - name: Cleanup Tailscale Node
-      if: always()
-      run: |
-        sudo tailscale logout || true
+      - name: Restore Workspace Data & Auto-Run run.sh
+        env:
+          NODE_ID: ${{ matrix.node }}
+        run: |
+          if [ -f /tmp/workspace-backup.tar.zst ]; then
+            sudo tar -I 'zstd -d' -xf /tmp/workspace-backup.tar.zst -C /home/Neotenet/
+            sudo rm -f /tmp/workspace-backup.tar.zst
+          elif [ -f workspace-backup.tar.gz ]; then
+            sudo tar -xzf workspace-backup.tar.gz -C /home/Neotenet/
+          fi
+          sudo chown -R Neotenet:Neotenet /home/Neotenet/workspace
+          if [ -f /home/Neotenet/workspace/run.sh ]; then
+            sudo sed -i 's/\r$//' /home/Neotenet/workspace/run.sh
+            sudo chmod +x /home/Neotenet/workspace/run.sh
+            sudo -u Neotenet tmux new-session -d -s bot "NODE_ID=$NODE_ID /usr/local/bin/run-bot bash -c 'cd /home/Neotenet/workspace && ./run.sh >> /home/Neotenet/workspace/run.log 2>&1'"
+            echo "Auto-started /home/Neotenet/workspace/run.sh inside tmux session 'bot'."
+          fi
+
+      - name: Connect Tailscale
+        env:
+          TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+        run: |
+          curl -fsSL https://tailscale.com/install.sh | sh > /dev/null
+          sudo tailscale up --authkey="$TAILSCALE_AUTHKEY" --hostname="s3-n${{ matrix.node }}-${{ github.run_id }}" --accept-dns=false --ssh
+          sleep 4
+          TS_IP=$(tailscale ip -4)
+          echo "Session 3 | Node ${{ matrix.node }} IP: $TS_IP"
+
+      - name: Keep Alive & Live Timer
+        env:
+          MINS_LIMIT: ${{ inputs.session_minutes || '345' }}
+        run: |
+          TOTAL_SECONDS=$((MINS_LIMIT * 60))
+          while [ $TOTAL_SECONDS -gt 0 ]; do
+            if [ -f /tmp/skip_timer ]; then
+              sudo rm -f /tmp/skip_timer
+              break
+            fi
+            HOURS=$((TOTAL_SECONDS / 3600))
+            MINS=$(((TOTAL_SECONDS % 3600) / 60))
+            echo "Session 3 (Node ${{ matrix.node }}) remaining: ${HOURS}h ${MINS}m"
+            sleep 60
+            TOTAL_SECONDS=$((TOTAL_SECONDS - 60))
+          done
+
+      - name: Backup Workspace (Multi-Core zstd Fast)
+        if: always()
+        run: |
+          cd /home/Neotenet
+          sudo tar -I 'zstd -T0 -1' \
+            --exclude='workspace/ramdisk/*' \
+            --exclude='workspace/scratch/*' \
+            --exclude='workspace/downloads/*' \
+            --exclude='workspace/tmp/*' \
+            --exclude='workspace/__pycache__' \
+            -cf /tmp/workspace-backup.tar.zst workspace/ || true
+
+      - name: Upload Workspace Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: workspace-backup-s3-node-${{ matrix.node }}
+          path: /tmp/workspace-backup.tar.zst
+          retention-days: 1
+
+      - name: Cleanup Tailscale Node
+        if: always()
+        run: |
+          sudo tailscale logout || true
 
   session-4:
     needs: session-3
     if: ${{ !cancelled() }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner_arch || 'ubuntu-24.04' }}
     timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ${{ fromJSON(inputs.nodes_json || '["1"]') }}
 
     steps:
-    - name: Checkout
-      uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
-    - name: Set Up User
-      env:
-        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        RUN_ID: ${{ github.run_id }}
-        REPO: ${{ github.repository }}
-      run: |
-        echo "runner:neo_tenet" | sudo chpasswd
-        sudo useradd -m -s /bin/bash Neotenet || true
-        echo "Neotenet:neo_tenet" | sudo chpasswd
-        sudo usermod -aG sudo Neotenet
-        sudo mkdir -p /home/Neotenet/workspace
-        echo "cd /home/Neotenet/workspace" | sudo tee -a /home/Neotenet/.bashrc > /dev/null
-        sudo chown -R Neotenet:Neotenet /home/Neotenet/workspace /home/Neotenet/.bashrc
-        sudo sed -i 's/PasswordAuthentication no/PasswordAuthentication yes/g' /etc/ssh/sshd_config || true
-        echo "PasswordAuthentication yes" | sudo tee /etc/ssh/sshd_config.d/99-password-auth.conf || true
-        sudo systemctl restart ssh || sudo service ssh restart || true
-
-        sudo bash -c "cat << 'EOF' > /usr/local/bin/stop-all
-        #!/bin/bash
-        echo 'Canceling all sessions and stopping workflow...'
-        curl -s -X POST -H 'Authorization: token $GH_TOKEN' -H 'Accept: application/vnd.github.v3+json' 'https://api.github.com/repos/$REPO/actions/runs/$RUN_ID/cancel'
-        sleep 4
-        sudo pkill -9 -f sleep || true
-        EOF"
-        sudo chmod +x /usr/local/bin/stop-all
-
-    - name: Download Workspace Artifact
-      uses: actions/download-artifact@v4
-      continue-on-error: true
-      with:
-        name: workspace-backup-s3
-        path: /tmp/
-
-    - name: Restore Workspace Data
-      run: |
-        if [ -f /tmp/workspace-backup.tar.gz ]; then
-          echo "Restoring backup from Session 3..."
-          sudo tar -xzf /tmp/workspace-backup.tar.gz -C /home/Neotenet/
-          sudo rm /tmp/workspace-backup.tar.gz
-        elif [ -f workspace-backup.tar.gz ]; then
-          echo "Restoring initial backup from Repository file..."
-          sudo tar -xzf workspace-backup.tar.gz -C /home/Neotenet/
-        else
-          echo "No backup file found, starting with empty workspace."
-        fi
-        sudo chown -R Neotenet:Neotenet /home/Neotenet/workspace
-
-    - name: Connect Tailscale
-      env:
-        TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
-      run: |
-        curl -fsSL https://tailscale.com/install.sh | sh
-        sudo tailscale up --authkey="$TAILSCALE_AUTHKEY" --hostname="session4-run-${{ github.run_id }}"
-        
-        echo "در حال تثبیت شبکه Tailscale..."
-        sleep 10
-        
-        TS_IP=$(tailscale ip -4)
-        echo "=========================================="
-        echo "SSH Connection Details (Session 4):"
-        echo "IP: $TS_IP"
-        echo "User: Neotenet"
-        echo "Password: neo_tenet"
-        echo "SSH Command: ssh -o ConnectTimeout=10 -o ServerAliveInterval=15 -o StrictHostKeyChecking=no Neotenet@$TS_IP"
-        echo "To stop ALL sessions type: stop-all"
-        echo "To skip to NEXT session type: touch /tmp/skip_timer"
-        echo "=========================================="
-
-    - name: Keep Alive & Live Timer (5.5 Hours)
-      run: |
-        TOTAL_SECONDS=19800
-        while [ $TOTAL_SECONDS -gt 0 ]; do
-          if [ -f /tmp/skip_timer ]; then
-            echo -e "\nSkip signal received! Ending Session 4 and saving backup..."
-            sudo rm -f /tmp/skip_timer
-            break
+      - name: Extreme Hardware, Storage, RAM & Network Optimization
+        run: |
+          sudo systemctl stop snapd snapd.socket apport fwupd ModemManager unattended-upgrades 2>/dev/null || true
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/share/swift /opt/hostedtoolcache/CodeQL || true
+          sudo docker system prune -af --volumes 2>/dev/null || true
+          sudo apt-get clean
+          sudo mkdir -p /mnt/scratch
+          sudo chmod 1777 /mnt/scratch
+          sudo modprobe zram || true
+          if [ -e /sys/block/zram0/disksize ]; then
+            echo zstd | sudo tee /sys/block/zram0/comp_algorithm > /dev/null || true
+            echo 10G | sudo tee /sys/block/zram0/disksize > /dev/null
+            sudo mkswap /dev/zram0 > /dev/null
+            sudo swapon -p 100 /dev/zram0
           fi
-          HOURS=$((TOTAL_SECONDS / 3600))
-          MINS=$(((TOTAL_SECONDS % 3600) / 60))
-          SECS=$((TOTAL_SECONDS % 60))
-          printf "\rTime remaining in Session 4: %02d:%02d:%02d" $HOURS $MINS $SECS
-          sleep 5
-          TOTAL_SECONDS=$((TOTAL_SECONDS - 5))
-        done
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq zstd tmux ethtool libjemalloc2 > /dev/null
+          JEMALLOC_PATH=$(find /usr/lib -name 'libjemalloc.so.2' 2>/dev/null | head -n 1)
+          [ -n "$JEMALLOC_PATH" ] && echo "LD_PRELOAD=$JEMALLOC_PATH" | sudo tee -a /etc/environment > /dev/null
+          printf "PYTHONUNBUFFERED=1\nPYTHONDONTWRITEBYTECODE=1\nPYTHONOPTIMIZE=1\nUV_THREADPOOL_SIZE=16\n" | sudo tee -a /etc/environment > /dev/null
+          cat << 'EOF' | sudo tee /etc/sysctl.d/99-ultra-perf.conf > /dev/null
+          net.core.default_qdisc = fq
+          net.ipv4.tcp_congestion_control = bbr
+          net.core.rmem_max = 67108864
+          net.core.wmem_max = 67108864
+          net.core.rmem_default = 1048576
+          net.core.wmem_default = 1048576
+          net.core.optmem_max = 65536
+          net.ipv4.tcp_rmem = 4096 131072 67108864
+          net.ipv4.tcp_wmem = 4096 131072 67108864
+          net.ipv4.udp_rmem_min = 16384
+          net.ipv4.udp_wmem_min = 16384
+          net.core.somaxconn = 65535
+          net.core.netdev_max_backlog = 65536
+          net.core.netdev_budget = 600
+          net.core.netdev_budget_usecs = 8000
+          net.ipv4.tcp_max_syn_backlog = 32768
+          net.ipv4.ip_local_port_range = 1024 65535
+          net.ipv4.tcp_tw_reuse = 1
+          net.ipv4.tcp_fin_timeout = 10
+          net.ipv4.tcp_keepalive_time = 60
+          net.ipv4.tcp_keepalive_intvl = 10
+          net.ipv4.tcp_keepalive_probes = 6
+          net.ipv4.tcp_fastopen = 3
+          net.ipv4.tcp_mtu_probing = 1
+          net.ipv4.tcp_slow_start_after_idle = 0
+          net.ipv4.tcp_notsent_lowat = 16384
+          net.ipv4.tcp_window_scaling = 1
+          net.ipv4.tcp_sack = 1
+          net.ipv4.tcp_no_metrics_save = 1
+          net.ipv4.neigh.default.gc_thresh1 = 4096
+          net.ipv4.neigh.default.gc_thresh2 = 8192
+          net.ipv4.neigh.default.gc_thresh3 = 16384
+          vm.swappiness = 100
+          vm.page-cluster = 0
+          vm.vfs_cache_pressure = 50
+          vm.dirty_ratio = 10
+          vm.dirty_background_ratio = 3
+          vm.min_free_kbytes = 131072
+          fs.file-max = 2097152
+          fs.nr_open = 2097152
+          fs.inotify.max_user_watches = 524288
+          fs.inotify.max_user_instances = 8192
+          EOF
+          sudo sysctl --system > /dev/null
+          IFACE=$(ip route show default | awk '/default/ {print $5; exit}')
+          if [ -n "$IFACE" ]; then
+            sudo ethtool -G "$IFACE" rx 4096 tx 4096 2>/dev/null || true
+            sudo ethtool -K "$IFACE" gro on gso on tso on rx-checksumming on tx-checksumming on 2>/dev/null || true
+            sudo tc qdisc replace dev "$IFACE" root fq 2>/dev/null || true
+          fi
+          printf "* soft nofile 1048576\n* hard nofile 1048576\nroot soft nofile 1048576\nroot hard nofile 1048576\n" | sudo tee /etc/security/limits.d/99-nofile.conf > /dev/null
+          sudo mkdir -p /etc/systemd/resolved.conf.d
+          printf "[Resolve]\nDNS=1.1.1.1 8.8.8.8\nFallbackDNS=1.0.0.1 8.8.4.4\nCache=yes\nDNSStubListener=yes\n" | sudo tee /etc/systemd/resolved.conf.d/dns.conf > /dev/null
+          sudo systemctl restart systemd-resolved || true
 
-    - name: Backup Workspace
-      if: always()
-      run: |
-        cd /home/Neotenet
-        sudo tar -czf /tmp/workspace-backup.tar.gz workspace/ || true
+      - name: Set Up User, RAM-Disk & Priority Wrapper
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ github.run_id }}
+          REPO: ${{ github.repository }}
+          SSH_PASSWORD: ${{ secrets.SSH_PASSWORD }}
+        run: |
+          PASS="${SSH_PASSWORD:-neo_tenet}"
+          echo "runner:$PASS" | sudo chpasswd
+          sudo useradd -m -s /bin/bash Neotenet || true
+          echo "Neotenet:$PASS" | sudo chpasswd
+          sudo usermod -aG sudo Neotenet
+          echo "Neotenet ALL=(ALL) NOPASSWD:ALL" | sudo tee /etc/sudoers.d/neotenet > /dev/null
+          sudo chmod 0440 /etc/sudoers.d/neotenet
+          sudo mkdir -p /home/Neotenet/workspace/ramdisk
+          sudo mount -t tmpfs -o size=6G,mode=1777 tmpfs /home/Neotenet/workspace/ramdisk
+          ln -sfn /mnt/scratch /home/Neotenet/workspace/scratch
+          echo "cd /home/Neotenet/workspace" | sudo tee -a /home/Neotenet/.bashrc > /dev/null
+          sudo chown -R Neotenet:Neotenet /home/Neotenet/workspace /home/Neotenet/.bashrc /mnt/scratch
+          sudo sed -i 's/PasswordAuthentication no/PasswordAuthentication yes/g' /etc/ssh/sshd_config || true
+          echo "PasswordAuthentication yes" | sudo tee /etc/ssh/sshd_config.d/99-password-auth.conf > /dev/null
+          sudo systemctl restart ssh || sudo service ssh restart || true
+          sudo bash -c 'cat << "EOF" > /usr/local/bin/run-bot
+          #!/bin/bash
+          exec sudo nice -n -10 ionice -c 1 -n 0 sudo -u Neotenet -E "$@"
+          EOF'
+          sudo chmod +x /usr/local/bin/run-bot
+          sudo bash -c "cat << 'EOF' > /usr/local/bin/stop-all
+          #!/bin/bash
+          curl -s -X POST -H 'Authorization: token $GH_TOKEN' -H 'Accept: application/vnd.github.v3+json' 'https://api.github.com/repos/$REPO/actions/runs/$RUN_ID/cancel'
+          sleep 3
+          sudo pkill -9 -f sleep || true
+          EOF"
+          sudo chmod +x /usr/local/bin/stop-all
 
-    - name: Upload Workspace Artifact
-      if: always()
-      uses: actions/upload-artifact@v4
-      with:
-        name: workspace-backup-s4
-        path: /tmp/workspace-backup.tar.gz
-        retention-days: 1
+      - name: Download Workspace Artifact
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: workspace-backup-s3-node-${{ matrix.node }}
+          path: /tmp/
 
-    - name: Cleanup Tailscale Node
-      if: always()
-      run: |
-        sudo tailscale logout || true
+      - name: Restore Workspace Data & Auto-Run run.sh
+        env:
+          NODE_ID: ${{ matrix.node }}
+        run: |
+          if [ -f /tmp/workspace-backup.tar.zst ]; then
+            sudo tar -I 'zstd -d' -xf /tmp/workspace-backup.tar.zst -C /home/Neotenet/
+            sudo rm -f /tmp/workspace-backup.tar.zst
+          elif [ -f workspace-backup.tar.gz ]; then
+            sudo tar -xzf workspace-backup.tar.gz -C /home/Neotenet/
+          fi
+          sudo chown -R Neotenet:Neotenet /home/Neotenet/workspace
+          if [ -f /home/Neotenet/workspace/run.sh ]; then
+            sudo sed -i 's/\r$//' /home/Neotenet/workspace/run.sh
+            sudo chmod +x /home/Neotenet/workspace/run.sh
+            sudo -u Neotenet tmux new-session -d -s bot "NODE_ID=$NODE_ID /usr/local/bin/run-bot bash -c 'cd /home/Neotenet/workspace && ./run.sh >> /home/Neotenet/workspace/run.log 2>&1'"
+            echo "Auto-started /home/Neotenet/workspace/run.sh inside tmux session 'bot'."
+          fi
+
+      - name: Connect Tailscale
+        env:
+          TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+        run: |
+          curl -fsSL https://tailscale.com/install.sh | sh > /dev/null
+          sudo tailscale up --authkey="$TAILSCALE_AUTHKEY" --hostname="s4-n${{ matrix.node }}-${{ github.run_id }}" --accept-dns=false --ssh
+          sleep 4
+          TS_IP=$(tailscale ip -4)
+          echo "Session 4 | Node ${{ matrix.node }} IP: $TS_IP"
+
+      - name: Keep Alive & Live Timer
+        env:
+          MINS_LIMIT: ${{ inputs.session_minutes || '345' }}
+        run: |
+          TOTAL_SECONDS=$((MINS_LIMIT * 60))
+          while [ $TOTAL_SECONDS -gt 0 ]; do
+            if [ -f /tmp/skip_timer ]; then
+              sudo rm -f /tmp/skip_timer
+              break
+            fi
+            HOURS=$((TOTAL_SECONDS / 3600))
+            MINS=$(((TOTAL_SECONDS % 3600) / 60))
+            echo "Session 4 (Node ${{ matrix.node }}) remaining: ${HOURS}h ${MINS}m"
+            sleep 60
+            TOTAL_SECONDS=$((TOTAL_SECONDS - 60))
+          done
+
+      - name: Backup Workspace (Multi-Core zstd Fast)
+        if: always()
+        run: |
+          cd /home/Neotenet
+          sudo tar -I 'zstd -T0 -1' \
+            --exclude='workspace/ramdisk/*' \
+            --exclude='workspace/scratch/*' \
+            --exclude='workspace/downloads/*' \
+            --exclude='workspace/tmp/*' \
+            --exclude='workspace/__pycache__' \
+            -cf /tmp/workspace-backup.tar.zst workspace/ || true
+
+      - name: Upload Workspace Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: workspace-backup-s4-node-${{ matrix.node }}
+          path: /tmp/workspace-backup.tar.zst
+          retention-days: 1
+
+      - name: Cleanup Tailscale Node
+        if: always()
+        run: |
+          sudo tailscale logout || true
 
   session-5:
     needs: session-4
     if: ${{ !cancelled() }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner_arch || 'ubuntu-24.04' }}
     timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ${{ fromJSON(inputs.nodes_json || '["1"]') }}
 
     steps:
-    - name: Checkout
-      uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
-    - name: Set Up User
-      env:
-        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        RUN_ID: ${{ github.run_id }}
-        REPO: ${{ github.repository }}
-      run: |
-        echo "runner:neo_tenet" | sudo chpasswd
-        sudo useradd -m -s /bin/bash Neotenet || true
-        echo "Neotenet:neo_tenet" | sudo chpasswd
-        sudo usermod -aG sudo Neotenet
-        sudo mkdir -p /home/Neotenet/workspace
-        echo "cd /home/Neotenet/workspace" | sudo tee -a /home/Neotenet/.bashrc > /dev/null
-        sudo chown -R Neotenet:Neotenet /home/Neotenet/workspace /home/Neotenet/.bashrc
-        sudo sed -i 's/PasswordAuthentication no/PasswordAuthentication yes/g' /etc/ssh/sshd_config || true
-        echo "PasswordAuthentication yes" | sudo tee /etc/ssh/sshd_config.d/99-password-auth.conf || true
-        sudo systemctl restart ssh || sudo service ssh restart || true
-
-        sudo bash -c "cat << 'EOF' > /usr/local/bin/stop-all
-        #!/bin/bash
-        echo 'Canceling all sessions and stopping workflow...'
-        curl -s -X POST -H 'Authorization: token $GH_TOKEN' -H 'Accept: application/vnd.github.v3+json' 'https://api.github.com/repos/$REPO/actions/runs/$RUN_ID/cancel'
-        sleep 4
-        sudo pkill -9 -f sleep || true
-        EOF"
-        sudo chmod +x /usr/local/bin/stop-all
-
-    - name: Download Workspace Artifact
-      uses: actions/download-artifact@v4
-      continue-on-error: true
-      with:
-        name: workspace-backup-s4
-        path: /tmp/
-
-    - name: Restore Workspace Data
-      run: |
-        if [ -f /tmp/workspace-backup.tar.gz ]; then
-          echo "Restoring backup from Session 4..."
-          sudo tar -xzf /tmp/workspace-backup.tar.gz -C /home/Neotenet/
-          sudo rm /tmp/workspace-backup.tar.gz
-        elif [ -f workspace-backup.tar.gz ]; then
-          echo "Restoring initial backup from Repository file..."
-          sudo tar -xzf workspace-backup.tar.gz -C /home/Neotenet/
-        else
-          echo "No backup file found, starting with empty workspace."
-        fi
-        sudo chown -R Neotenet:Neotenet /home/Neotenet/workspace
-
-    - name: Connect Tailscale
-      env:
-        TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
-      run: |
-        curl -fsSL https://tailscale.com/install.sh | sh
-        sudo tailscale up --authkey="$TAILSCALE_AUTHKEY" --hostname="session5-run-${{ github.run_id }}"
-        
-        echo "در حال تثبیت شبکه Tailscale..."
-        sleep 10
-        
-        TS_IP=$(tailscale ip -4)
-        echo "=========================================="
-        echo "SSH Connection Details (Session 5):"
-        echo "IP: $TS_IP"
-        echo "User: Neotenet"
-        echo "Password: neo_tenet"
-        echo "SSH Command: ssh -o ConnectTimeout=10 -o ServerAliveInterval=15 -o StrictHostKeyChecking=no Neotenet@$TS_IP"
-        echo "To stop ALL sessions type: stop-all"
-        echo "To skip to NEXT session type: touch /tmp/skip_timer"
-        echo "=========================================="
-
-    - name: Keep Alive & Live Timer (5.5 Hours)
-      run: |
-        TOTAL_SECONDS=19800
-        while [ $TOTAL_SECONDS -gt 0 ]; do
-          if [ -f /tmp/skip_timer ]; then
-            echo -e "\nSkip signal received! Ending Session 5 and saving backup..."
-            sudo rm -f /tmp/skip_timer
-            break
+      - name: Extreme Hardware, Storage, RAM & Network Optimization
+        run: |
+          sudo systemctl stop snapd snapd.socket apport fwupd ModemManager unattended-upgrades 2>/dev/null || true
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/share/swift /opt/hostedtoolcache/CodeQL || true
+          sudo docker system prune -af --volumes 2>/dev/null || true
+          sudo apt-get clean
+          sudo mkdir -p /mnt/scratch
+          sudo chmod 1777 /mnt/scratch
+          sudo modprobe zram || true
+          if [ -e /sys/block/zram0/disksize ]; then
+            echo zstd | sudo tee /sys/block/zram0/comp_algorithm > /dev/null || true
+            echo 10G | sudo tee /sys/block/zram0/disksize > /dev/null
+            sudo mkswap /dev/zram0 > /dev/null
+            sudo swapon -p 100 /dev/zram0
           fi
-          HOURS=$((TOTAL_SECONDS / 3600))
-          MINS=$(((TOTAL_SECONDS % 3600) / 60))
-          SECS=$((TOTAL_SECONDS % 60))
-          printf "\rTime remaining in Session 5: %02d:%02d:%02d" $HOURS $MINS $SECS
-          sleep 5
-          TOTAL_SECONDS=$((TOTAL_SECONDS - 5))
-        done
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq zstd tmux ethtool libjemalloc2 > /dev/null
+          JEMALLOC_PATH=$(find /usr/lib -name 'libjemalloc.so.2' 2>/dev/null | head -n 1)
+          [ -n "$JEMALLOC_PATH" ] && echo "LD_PRELOAD=$JEMALLOC_PATH" | sudo tee -a /etc/environment > /dev/null
+          printf "PYTHONUNBUFFERED=1\nPYTHONDONTWRITEBYTECODE=1\nPYTHONOPTIMIZE=1\nUV_THREADPOOL_SIZE=16\n" | sudo tee -a /etc/environment > /dev/null
+          cat << 'EOF' | sudo tee /etc/sysctl.d/99-ultra-perf.conf > /dev/null
+          net.core.default_qdisc = fq
+          net.ipv4.tcp_congestion_control = bbr
+          net.core.rmem_max = 67108864
+          net.core.wmem_max = 67108864
+          net.core.rmem_default = 1048576
+          net.core.wmem_default = 1048576
+          net.core.optmem_max = 65536
+          net.ipv4.tcp_rmem = 4096 131072 67108864
+          net.ipv4.tcp_wmem = 4096 131072 67108864
+          net.ipv4.udp_rmem_min = 16384
+          net.ipv4.udp_wmem_min = 16384
+          net.core.somaxconn = 65535
+          net.core.netdev_max_backlog = 65536
+          net.core.netdev_budget = 600
+          net.core.netdev_budget_usecs = 8000
+          net.ipv4.tcp_max_syn_backlog = 32768
+          net.ipv4.ip_local_port_range = 1024 65535
+          net.ipv4.tcp_tw_reuse = 1
+          net.ipv4.tcp_fin_timeout = 10
+          net.ipv4.tcp_keepalive_time = 60
+          net.ipv4.tcp_keepalive_intvl = 10
+          net.ipv4.tcp_keepalive_probes = 6
+          net.ipv4.tcp_fastopen = 3
+          net.ipv4.tcp_mtu_probing = 1
+          net.ipv4.tcp_slow_start_after_idle = 0
+          net.ipv4.tcp_notsent_lowat = 16384
+          net.ipv4.tcp_window_scaling = 1
+          net.ipv4.tcp_sack = 1
+          net.ipv4.tcp_no_metrics_save = 1
+          net.ipv4.neigh.default.gc_thresh1 = 4096
+          net.ipv4.neigh.default.gc_thresh2 = 8192
+          net.ipv4.neigh.default.gc_thresh3 = 16384
+          vm.swappiness = 100
+          vm.page-cluster = 0
+          vm.vfs_cache_pressure = 50
+          vm.dirty_ratio = 10
+          vm.dirty_background_ratio = 3
+          vm.min_free_kbytes = 131072
+          fs.file-max = 2097152
+          fs.nr_open = 2097152
+          fs.inotify.max_user_watches = 524288
+          fs.inotify.max_user_instances = 8192
+          EOF
+          sudo sysctl --system > /dev/null
+          IFACE=$(ip route show default | awk '/default/ {print $5; exit}')
+          if [ -n "$IFACE" ]; then
+            sudo ethtool -G "$IFACE" rx 4096 tx 4096 2>/dev/null || true
+            sudo ethtool -K "$IFACE" gro on gso on tso on rx-checksumming on tx-checksumming on 2>/dev/null || true
+            sudo tc qdisc replace dev "$IFACE" root fq 2>/dev/null || true
+          fi
+          printf "* soft nofile 1048576\n* hard nofile 1048576\nroot soft nofile 1048576\nroot hard nofile 1048576\n" | sudo tee /etc/security/limits.d/99-nofile.conf > /dev/null
+          sudo mkdir -p /etc/systemd/resolved.conf.d
+          printf "[Resolve]\nDNS=1.1.1.1 8.8.8.8\nFallbackDNS=1.0.0.1 8.8.4.4\nCache=yes\nDNSStubListener=yes\n" | sudo tee /etc/systemd/resolved.conf.d/dns.conf > /dev/null
+          sudo systemctl restart systemd-resolved || true
 
-    - name: Backup Workspace
-      if: always()
-      run: |
-        cd /home/Neotenet
-        sudo tar -czf /tmp/workspace-backup.tar.gz workspace/ || true
+      - name: Set Up User, RAM-Disk & Priority Wrapper
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ github.run_id }}
+          REPO: ${{ github.repository }}
+          SSH_PASSWORD: ${{ secrets.SSH_PASSWORD }}
+        run: |
+          PASS="${SSH_PASSWORD:-neo_tenet}"
+          echo "runner:$PASS" | sudo chpasswd
+          sudo useradd -m -s /bin/bash Neotenet || true
+          echo "Neotenet:$PASS" | sudo chpasswd
+          sudo usermod -aG sudo Neotenet
+          echo "Neotenet ALL=(ALL) NOPASSWD:ALL" | sudo tee /etc/sudoers.d/neotenet > /dev/null
+          sudo chmod 0440 /etc/sudoers.d/neotenet
+          sudo mkdir -p /home/Neotenet/workspace/ramdisk
+          sudo mount -t tmpfs -o size=6G,mode=1777 tmpfs /home/Neotenet/workspace/ramdisk
+          ln -sfn /mnt/scratch /home/Neotenet/workspace/scratch
+          echo "cd /home/Neotenet/workspace" | sudo tee -a /home/Neotenet/.bashrc > /dev/null
+          sudo chown -R Neotenet:Neotenet /home/Neotenet/workspace /home/Neotenet/.bashrc /mnt/scratch
+          sudo sed -i 's/PasswordAuthentication no/PasswordAuthentication yes/g' /etc/ssh/sshd_config || true
+          echo "PasswordAuthentication yes" | sudo tee /etc/ssh/sshd_config.d/99-password-auth.conf > /dev/null
+          sudo systemctl restart ssh || sudo service ssh restart || true
+          sudo bash -c 'cat << "EOF" > /usr/local/bin/run-bot
+          #!/bin/bash
+          exec sudo nice -n -10 ionice -c 1 -n 0 sudo -u Neotenet -E "$@"
+          EOF'
+          sudo chmod +x /usr/local/bin/run-bot
+          sudo bash -c "cat << 'EOF' > /usr/local/bin/stop-all
+          #!/bin/bash
+          curl -s -X POST -H 'Authorization: token $GH_TOKEN' -H 'Accept: application/vnd.github.v3+json' 'https://api.github.com/repos/$REPO/actions/runs/$RUN_ID/cancel'
+          sleep 3
+          sudo pkill -9 -f sleep || true
+          EOF"
+          sudo chmod +x /usr/local/bin/stop-all
 
-    - name: Upload Workspace Artifact
-      if: always()
-      uses: actions/upload-artifact@v4
-      with:
-        name: workspace-backup-s5
-        path: /tmp/workspace-backup.tar.gz
-        retention-days: 1
+      - name: Download Workspace Artifact
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: workspace-backup-s4-node-${{ matrix.node }}
+          path: /tmp/
 
-    - name: Cleanup Tailscale Node
-      if: always()
-      run: |
-        sudo tailscale logout || true
+      - name: Restore Workspace Data & Auto-Run run.sh
+        env:
+          NODE_ID: ${{ matrix.node }}
+        run: |
+          if [ -f /tmp/workspace-backup.tar.zst ]; then
+            sudo tar -I 'zstd -d' -xf /tmp/workspace-backup.tar.zst -C /home/Neotenet/
+            sudo rm -f /tmp/workspace-backup.tar.zst
+          elif [ -f workspace-backup.tar.gz ]; then
+            sudo tar -xzf workspace-backup.tar.gz -C /home/Neotenet/
+          fi
+          sudo chown -R Neotenet:Neotenet /home/Neotenet/workspace
+          if [ -f /home/Neotenet/workspace/run.sh ]; then
+            sudo sed -i 's/\r$//' /home/Neotenet/workspace/run.sh
+            sudo chmod +x /home/Neotenet/workspace/run.sh
+            sudo -u Neotenet tmux new-session -d -s bot "NODE_ID=$NODE_ID /usr/local/bin/run-bot bash -c 'cd /home/Neotenet/workspace && ./run.sh >> /home/Neotenet/workspace/run.log 2>&1'"
+            echo "Auto-started /home/Neotenet/workspace/run.sh inside tmux session 'bot'."
+          fi
+
+      - name: Connect Tailscale
+        env:
+          TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+        run: |
+          curl -fsSL https://tailscale.com/install.sh | sh > /dev/null
+          sudo tailscale up --authkey="$TAILSCALE_AUTHKEY" --hostname="s5-n${{ matrix.node }}-${{ github.run_id }}" --accept-dns=false --ssh
+          sleep 4
+          TS_IP=$(tailscale ip -4)
+          echo "Session 5 | Node ${{ matrix.node }} IP: $TS_IP"
+
+      - name: Keep Alive & Live Timer
+        env:
+          MINS_LIMIT: ${{ inputs.session_minutes || '345' }}
+        run: |
+          TOTAL_SECONDS=$((MINS_LIMIT * 60))
+          while [ $TOTAL_SECONDS -gt 0 ]; do
+            if [ -f /tmp/skip_timer ]; then
+              sudo rm -f /tmp/skip_timer
+              break
+            fi
+            HOURS=$((TOTAL_SECONDS / 3600))
+            MINS=$(((TOTAL_SECONDS % 3600) / 60))
+            echo "Session 5 (Node ${{ matrix.node }}) remaining: ${HOURS}h ${MINS}m"
+            sleep 60
+            TOTAL_SECONDS=$((TOTAL_SECONDS - 60))
+          done
+
+      - name: Backup Workspace (Multi-Core zstd Fast)
+        if: always()
+        run: |
+          cd /home/Neotenet
+          sudo tar -I 'zstd -T0 -1' \
+            --exclude='workspace/ramdisk/*' \
+            --exclude='workspace/scratch/*' \
+            --exclude='workspace/downloads/*' \
+            --exclude='workspace/tmp/*' \
+            --exclude='workspace/__pycache__' \
+            -cf /tmp/workspace-backup.tar.zst workspace/ || true
+
+      - name: Upload Workspace Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: workspace-backup-s5-node-${{ matrix.node }}
+          path: /tmp/workspace-backup.tar.zst
+          retention-days: 1
+
+      - name: Cleanup Tailscale Node
+        if: always()
+        run: |
+          sudo tailscale logout || true
 
   session-6:
     needs: session-5
     if: ${{ !cancelled() }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner_arch || 'ubuntu-24.04' }}
     timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ${{ fromJSON(inputs.nodes_json || '["1"]') }}
 
     steps:
-    - name: Checkout
-      uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
-    - name: Set Up User
-      env:
-        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        RUN_ID: ${{ github.run_id }}
-        REPO: ${{ github.repository }}
-      run: |
-        echo "runner:neo_tenet" | sudo chpasswd
-        sudo useradd -m -s /bin/bash Neotenet || true
-        echo "Neotenet:neo_tenet" | sudo chpasswd
-        sudo usermod -aG sudo Neotenet
-        sudo mkdir -p /home/Neotenet/workspace
-        echo "cd /home/Neotenet/workspace" | sudo tee -a /home/Neotenet/.bashrc > /dev/null
-        sudo chown -R Neotenet:Neotenet /home/Neotenet/workspace /home/Neotenet/.bashrc
-        sudo sed -i 's/PasswordAuthentication no/PasswordAuthentication yes/g' /etc/ssh/sshd_config || true
-        echo "PasswordAuthentication yes" | sudo tee /etc/ssh/sshd_config.d/99-password-auth.conf || true
-        sudo systemctl restart ssh || sudo service ssh restart || true
-
-        sudo bash -c "cat << 'EOF' > /usr/local/bin/stop-all
-        #!/bin/bash
-        echo 'Canceling all sessions and stopping workflow...'
-        curl -s -X POST -H 'Authorization: token $GH_TOKEN' -H 'Accept: application/vnd.github.v3+json' 'https://api.github.com/repos/$REPO/actions/runs/$RUN_ID/cancel'
-        sleep 4
-        sudo pkill -9 -f sleep || true
-        EOF"
-        sudo chmod +x /usr/local/bin/stop-all
-
-    - name: Download Workspace Artifact
-      uses: actions/download-artifact@v4
-      continue-on-error: true
-      with:
-        name: workspace-backup-s5
-        path: /tmp/
-
-    - name: Restore Workspace Data
-      run: |
-        if [ -f /tmp/workspace-backup.tar.gz ]; then
-          echo "Restoring backup from Session 5..."
-          sudo tar -xzf /tmp/workspace-backup.tar.gz -C /home/Neotenet/
-          sudo rm /tmp/workspace-backup.tar.gz
-        elif [ -f workspace-backup.tar.gz ]; then
-          echo "Restoring initial backup from Repository file..."
-          sudo tar -xzf workspace-backup.tar.gz -C /home/Neotenet/
-        else
-          echo "No backup file found, starting with empty workspace."
-        fi
-        sudo chown -R Neotenet:Neotenet /home/Neotenet/workspace
-
-    - name: Connect Tailscale
-      env:
-        TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
-      run: |
-        curl -fsSL https://tailscale.com/install.sh | sh
-        sudo tailscale up --authkey="$TAILSCALE_AUTHKEY" --hostname="session6-run-${{ github.run_id }}"
-        
-        echo "در حال تثبیت شبکه Tailscale..."
-        sleep 10
-        
-        TS_IP=$(tailscale ip -4)
-        echo "=========================================="
-        echo "SSH Connection Details (Session 6):"
-        echo "IP: $TS_IP"
-        echo "User: Neotenet"
-        echo "Password: neo_tenet"
-        echo "SSH Command: ssh -o ConnectTimeout=10 -o ServerAliveInterval=15 -o StrictHostKeyChecking=no Neotenet@$TS_IP"
-        echo "To stop ALL sessions type: stop-all"
-        echo "To skip to NEXT session type: touch /tmp/skip_timer"
-        echo "=========================================="
-
-    - name: Keep Alive & Live Timer (5 Hours 50 Mins)
-      run: |
-        TOTAL_SECONDS=21000
-        while [ $TOTAL_SECONDS -gt 0 ]; do
-          if [ -f /tmp/skip_timer ]; then
-            echo -e "\nSkip signal received! Ending Session 6 and saving final backup..."
-            sudo rm -f /tmp/skip_timer
-            break
+      - name: Extreme Hardware, Storage, RAM & Network Optimization
+        run: |
+          sudo systemctl stop snapd snapd.socket apport fwupd ModemManager unattended-upgrades 2>/dev/null || true
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/share/swift /opt/hostedtoolcache/CodeQL || true
+          sudo docker system prune -af --volumes 2>/dev/null || true
+          sudo apt-get clean
+          sudo mkdir -p /mnt/scratch
+          sudo chmod 1777 /mnt/scratch
+          sudo modprobe zram || true
+          if [ -e /sys/block/zram0/disksize ]; then
+            echo zstd | sudo tee /sys/block/zram0/comp_algorithm > /dev/null || true
+            echo 10G | sudo tee /sys/block/zram0/disksize > /dev/null
+            sudo mkswap /dev/zram0 > /dev/null
+            sudo swapon -p 100 /dev/zram0
           fi
-          HOURS=$((TOTAL_SECONDS / 3600))
-          MINS=$(((TOTAL_SECONDS % 3600) / 60))
-          SECS=$((TOTAL_SECONDS % 60))
-          printf "\rTime remaining in Session 6: %02d:%02d:%02d" $HOURS $MINS $SECS
-          sleep 5
-          TOTAL_SECONDS=$((TOTAL_SECONDS - 5))
-        done
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq zstd tmux ethtool libjemalloc2 > /dev/null
+          JEMALLOC_PATH=$(find /usr/lib -name 'libjemalloc.so.2' 2>/dev/null | head -n 1)
+          [ -n "$JEMALLOC_PATH" ] && echo "LD_PRELOAD=$JEMALLOC_PATH" | sudo tee -a /etc/environment > /dev/null
+          printf "PYTHONUNBUFFERED=1\nPYTHONDONTWRITEBYTECODE=1\nPYTHONOPTIMIZE=1\nUV_THREADPOOL_SIZE=16\n" | sudo tee -a /etc/environment > /dev/null
+          cat << 'EOF' | sudo tee /etc/sysctl.d/99-ultra-perf.conf > /dev/null
+          net.core.default_qdisc = fq
+          net.ipv4.tcp_congestion_control = bbr
+          net.core.rmem_max = 67108864
+          net.core.wmem_max = 67108864
+          net.core.rmem_default = 1048576
+          net.core.wmem_default = 1048576
+          net.core.optmem_max = 65536
+          net.ipv4.tcp_rmem = 4096 131072 67108864
+          net.ipv4.tcp_wmem = 4096 131072 67108864
+          net.ipv4.udp_rmem_min = 16384
+          net.ipv4.udp_wmem_min = 16384
+          net.core.somaxconn = 65535
+          net.core.netdev_max_backlog = 65536
+          net.core.netdev_budget = 600
+          net.core.netdev_budget_usecs = 8000
+          net.ipv4.tcp_max_syn_backlog = 32768
+          net.ipv4.ip_local_port_range = 1024 65535
+          net.ipv4.tcp_tw_reuse = 1
+          net.ipv4.tcp_fin_timeout = 10
+          net.ipv4.tcp_keepalive_time = 60
+          net.ipv4.tcp_keepalive_intvl = 10
+          net.ipv4.tcp_keepalive_probes = 6
+          net.ipv4.tcp_fastopen = 3
+          net.ipv4.tcp_mtu_probing = 1
+          net.ipv4.tcp_slow_start_after_idle = 0
+          net.ipv4.tcp_notsent_lowat = 16384
+          net.ipv4.tcp_window_scaling = 1
+          net.ipv4.tcp_sack = 1
+          net.ipv4.tcp_no_metrics_save = 1
+          net.ipv4.neigh.default.gc_thresh1 = 4096
+          net.ipv4.neigh.default.gc_thresh2 = 8192
+          net.ipv4.neigh.default.gc_thresh3 = 16384
+          vm.swappiness = 100
+          vm.page-cluster = 0
+          vm.vfs_cache_pressure = 50
+          vm.dirty_ratio = 10
+          vm.dirty_background_ratio = 3
+          vm.min_free_kbytes = 131072
+          fs.file-max = 2097152
+          fs.nr_open = 2097152
+          fs.inotify.max_user_watches = 524288
+          fs.inotify.max_user_instances = 8192
+          EOF
+          sudo sysctl --system > /dev/null
+          IFACE=$(ip route show default | awk '/default/ {print $5; exit}')
+          if [ -n "$IFACE" ]; then
+            sudo ethtool -G "$IFACE" rx 4096 tx 4096 2>/dev/null || true
+            sudo ethtool -K "$IFACE" gro on gso on tso on rx-checksumming on tx-checksumming on 2>/dev/null || true
+            sudo tc qdisc replace dev "$IFACE" root fq 2>/dev/null || true
+          fi
+          printf "* soft nofile 1048576\n* hard nofile 1048576\nroot soft nofile 1048576\nroot hard nofile 1048576\n" | sudo tee /etc/security/limits.d/99-nofile.conf > /dev/null
+          sudo mkdir -p /etc/systemd/resolved.conf.d
+          printf "[Resolve]\nDNS=1.1.1.1 8.8.8.8\nFallbackDNS=1.0.0.1 8.8.4.4\nCache=yes\nDNSStubListener=yes\n" | sudo tee /etc/systemd/resolved.conf.d/dns.conf > /dev/null
+          sudo systemctl restart systemd-resolved || true
 
-    - name: Backup Workspace
-      if: always()
-      run: |
-        cd /home/Neotenet
-        sudo tar -czf /tmp/workspace-backup.tar.gz workspace/ || true
+      - name: Set Up User, RAM-Disk & Priority Wrapper
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ github.run_id }}
+          REPO: ${{ github.repository }}
+          SSH_PASSWORD: ${{ secrets.SSH_PASSWORD }}
+        run: |
+          PASS="${SSH_PASSWORD:-neo_tenet}"
+          echo "runner:$PASS" | sudo chpasswd
+          sudo useradd -m -s /bin/bash Neotenet || true
+          echo "Neotenet:$PASS" | sudo chpasswd
+          sudo usermod -aG sudo Neotenet
+          echo "Neotenet ALL=(ALL) NOPASSWD:ALL" | sudo tee /etc/sudoers.d/neotenet > /dev/null
+          sudo chmod 0440 /etc/sudoers.d/neotenet
+          sudo mkdir -p /home/Neotenet/workspace/ramdisk
+          sudo mount -t tmpfs -o size=6G,mode=1777 tmpfs /home/Neotenet/workspace/ramdisk
+          ln -sfn /mnt/scratch /home/Neotenet/workspace/scratch
+          echo "cd /home/Neotenet/workspace" | sudo tee -a /home/Neotenet/.bashrc > /dev/null
+          sudo chown -R Neotenet:Neotenet /home/Neotenet/workspace /home/Neotenet/.bashrc /mnt/scratch
+          sudo sed -i 's/PasswordAuthentication no/PasswordAuthentication yes/g' /etc/ssh/sshd_config || true
+          echo "PasswordAuthentication yes" | sudo tee /etc/ssh/sshd_config.d/99-password-auth.conf > /dev/null
+          sudo systemctl restart ssh || sudo service ssh restart || true
+          sudo bash -c 'cat << "EOF" > /usr/local/bin/run-bot
+          #!/bin/bash
+          exec sudo nice -n -10 ionice -c 1 -n 0 sudo -u Neotenet -E "$@"
+          EOF'
+          sudo chmod +x /usr/local/bin/run-bot
+          sudo bash -c "cat << 'EOF' > /usr/local/bin/stop-all
+          #!/bin/bash
+          curl -s -X POST -H 'Authorization: token $GH_TOKEN' -H 'Accept: application/vnd.github.v3+json' 'https://api.github.com/repos/$REPO/actions/runs/$RUN_ID/cancel'
+          sleep 3
+          sudo pkill -9 -f sleep || true
+          EOF"
+          sudo chmod +x /usr/local/bin/stop-all
 
-    - name: Upload Workspace Artifact
-      if: always()
-      uses: actions/upload-artifact@v4
-      with:
-        name: workspace-backup-s6
-        path: /tmp/workspace-backup.tar.gz
-        retention-days: 1
+      - name: Download Workspace Artifact
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: workspace-backup-s5-node-${{ matrix.node }}
+          path: /tmp/
 
-    - name: Cleanup Tailscale Node
-      if: always()
-      run: |
-        sudo tailscale logout || true
+      - name: Restore Workspace Data & Auto-Run run.sh
+        env:
+          NODE_ID: ${{ matrix.node }}
+        run: |
+          if [ -f /tmp/workspace-backup.tar.zst ]; then
+            sudo tar -I 'zstd -d' -xf /tmp/workspace-backup.tar.zst -C /home/Neotenet/
+            sudo rm -f /tmp/workspace-backup.tar.zst
+          elif [ -f workspace-backup.tar.gz ]; then
+            sudo tar -xzf workspace-backup.tar.gz -C /home/Neotenet/
+          fi
+          sudo chown -R Neotenet:Neotenet /home/Neotenet/workspace
+          if [ -f /home/Neotenet/workspace/run.sh ]; then
+            sudo sed -i 's/\r$//' /home/Neotenet/workspace/run.sh
+            sudo chmod +x /home/Neotenet/workspace/run.sh
+            sudo -u Neotenet tmux new-session -d -s bot "NODE_ID=$NODE_ID /usr/local/bin/run-bot bash -c 'cd /home/Neotenet/workspace && ./run.sh >> /home/Neotenet/workspace/run.log 2>&1'"
+            echo "Auto-started /home/Neotenet/workspace/run.sh inside tmux session 'bot'."
+          fi
+
+      - name: Connect Tailscale
+        env:
+          TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+        run: |
+          curl -fsSL https://tailscale.com/install.sh | sh > /dev/null
+          sudo tailscale up --authkey="$TAILSCALE_AUTHKEY" --hostname="s6-n${{ matrix.node }}-${{ github.run_id }}" --accept-dns=false --ssh
+          sleep 4
+          TS_IP=$(tailscale ip -4)
+          echo "Session 6 | Node ${{ matrix.node }} IP: $TS_IP"
+
+      - name: Keep Alive & Live Timer
+        env:
+          MINS_LIMIT: ${{ inputs.session_minutes || '350' }}
+        run: |
+          TOTAL_SECONDS=$((MINS_LIMIT * 60))
+          while [ $TOTAL_SECONDS -gt 0 ]; do
+            if [ -f /tmp/skip_timer ]; then
+              sudo rm -f /tmp/skip_timer
+              break
+            fi
+            HOURS=$((TOTAL_SECONDS / 3600))
+            MINS=$(((TOTAL_SECONDS % 3600) / 60))
+            echo "Session 6 (Node ${{ matrix.node }}) remaining: ${HOURS}h ${MINS}m"
+            sleep 60
+            TOTAL_SECONDS=$((TOTAL_SECONDS - 60))
+          done
+
+      - name: Backup Workspace (Multi-Core zstd Fast)
+        if: always()
+        run: |
+          cd /home/Neotenet
+          sudo tar -I 'zstd -T0 -1' \
+            --exclude='workspace/ramdisk/*' \
+            --exclude='workspace/scratch/*' \
+            --exclude='workspace/downloads/*' \
+            --exclude='workspace/tmp/*' \
+            --exclude='workspace/__pycache__' \
+            -cf /tmp/workspace-backup.tar.zst workspace/ || true
+
+      - name: Upload Workspace Artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: workspace-backup-s6-node-${{ matrix.node }}
+          path: /tmp/workspace-backup.tar.zst
+          retention-days: 1
+
+      - name: Cleanup Tailscale Node
+        if: always()
+        run: |
+          sudo tailscale logout || true
