@@ -1,31 +1,7 @@
-name: Ubuntu Ultra-Performance Cluster via Tailscale (33h Persistent)
+name: Ubuntu Max-Performance SSH via Tailscale (35h Persistent)
 
 on:
   workflow_dispatch:
-    inputs:
-      runner_arch:
-        description: 'معماری سخت‌افزار (Cobalt 100 ARM64 سریع‌تر است یا x64 استاندارد)'
-        required: true
-        default: 'ubuntu-24.04'
-        type: choice
-        options:
-          - ubuntu-24.04
-          - ubuntu-24.04-arm
-      nodes_json:
-        description: 'تعداد سرور موازی رایگان (هر نود = 4 هسته + 16GB رم)'
-        required: true
-        default: '["1"]'
-        type: choice
-        options:
-          - '["1"]'
-          - '["1","2"]'
-          - '["1","2","3"]'
-          - '["1","2","3","4"]'
-      session_minutes:
-        description: 'مدت زمان هر سشن به دقیقه (حداکثر مجاز 350 دقیقه)'
-        required: true
-        default: '345'
-        type: string
 
 permissions:
   actions: write
@@ -37,18 +13,14 @@ concurrency:
 
 jobs:
   session-1:
-    runs-on: ${{ inputs.runner_arch || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 360
-    strategy:
-      fail-fast: false
-      matrix:
-        node: ${{ fromJSON(inputs.nodes_json || '["1"]') }}
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Extreme Hardware, Storage, RAM & Network Optimization
+      - name: Auto-Tune Hardware, Storage, RAM & Network to Max Limit
         run: |
           sudo systemctl stop snapd snapd.socket apport fwupd ModemManager unattended-upgrades 2>/dev/null || true
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/share/swift /opt/hostedtoolcache/CodeQL || true
@@ -66,7 +38,7 @@ jobs:
           fi
 
           sudo apt-get update -qq
-          sudo apt-get install -y -qq zstd tmux ethtool libjemalloc2 > /dev/null
+          sudo apt-get install -y -qq zstd tmux ethtool libjemalloc2 aria2 jq > /dev/null
 
           JEMALLOC_PATH=$(find /usr/lib -name 'libjemalloc.so.2' 2>/dev/null | head -n 1)
           if [ -n "$JEMALLOC_PATH" ]; then
@@ -156,8 +128,17 @@ jobs:
           sudo mount -t tmpfs -o size=6G,mode=1777 tmpfs /home/Neotenet/workspace/ramdisk
           ln -sfn /mnt/scratch /home/Neotenet/workspace/scratch
 
-          echo "cd /home/Neotenet/workspace" | sudo tee -a /home/Neotenet/.bashrc > /dev/null
+          JEMALLOC_PATH=$(find /usr/lib -name 'libjemalloc.so.2' 2>/dev/null | head -n 1)
+          cat << EOF | sudo tee -a /home/Neotenet/.bashrc > /dev/null
+          export LD_PRELOAD="$JEMALLOC_PATH"
+          export PYTHONUNBUFFERED=1
+          export PYTHONDONTWRITEBYTECODE=1
+          export PYTHONOPTIMIZE=1
+          export UV_THREADPOOL_SIZE=16
+          cd /home/Neotenet/workspace
+          EOF
           sudo chown -R Neotenet:Neotenet /home/Neotenet/workspace /home/Neotenet/.bashrc /mnt/scratch
+
           sudo sed -i 's/PasswordAuthentication no/PasswordAuthentication yes/g' /etc/ssh/sshd_config || true
           echo "PasswordAuthentication yes" | sudo tee /etc/ssh/sshd_config.d/99-password-auth.conf > /dev/null
           sudo systemctl restart ssh || sudo service ssh restart || true
@@ -189,21 +170,21 @@ jobs:
           TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
         run: |
           curl -fsSL https://tailscale.com/install.sh | sh > /dev/null
-          sudo tailscale up --authkey="$TAILSCALE_AUTHKEY" --hostname="s1-n${{ matrix.node }}-${{ github.run_id }}" --accept-dns=false --ssh
+          sudo tailscale up --authkey="$TAILSCALE_AUTHKEY" --hostname="session1-run-${{ github.run_id }}" --accept-dns=false --ssh
           sleep 4
           TS_IP=$(tailscale ip -4)
           echo "=========================================="
-          echo "Session 1 | Node ${{ matrix.node }} Ready"
+          echo "SSH Connection Details (Session 1):"
           echo "IP: $TS_IP"
+          echo "User: Neotenet | Password: ${SSH_PASSWORD:-neo_tenet}"
           echo "SSH: ssh -o ConnectTimeout=10 -o ServerAliveInterval=15 -o StrictHostKeyChecking=no Neotenet@$TS_IP"
-          echo "Place your script at /home/Neotenet/workspace/run.sh for auto-execution in Sessions 2-6."
+          echo "Root Free: $(df -h / | awk 'NR==2 {print $4}') | NVMe Scratch: $(df -h /mnt | awk 'NR==2 {print $4}') | RAM+zram: $(free -h | awk '/Mem:/ {print $2}')+$(free -h | awk '/Swap:/ {print $2}')"
+          echo "Place your script at /home/Neotenet/workspace/run.sh for auto-start in Sessions 2-6."
           echo "=========================================="
 
-      - name: Keep Alive & Live Timer
-        env:
-          MINS_LIMIT: ${{ inputs.session_minutes || '345' }}
+      - name: Keep Alive & Live Timer (5h 52m)
         run: |
-          TOTAL_SECONDS=$((MINS_LIMIT * 60))
+          TOTAL_SECONDS=21120
           while [ $TOTAL_SECONDS -gt 0 ]; do
             if [ -f /tmp/skip_timer ]; then
               sudo rm -f /tmp/skip_timer
@@ -211,7 +192,7 @@ jobs:
             fi
             HOURS=$((TOTAL_SECONDS / 3600))
             MINS=$(((TOTAL_SECONDS % 3600) / 60))
-            echo "Session 1 (Node ${{ matrix.node }}) remaining: ${HOURS}h ${MINS}m"
+            echo "Session 1 remaining: ${HOURS}h ${MINS}m"
             sleep 60
             TOTAL_SECONDS=$((TOTAL_SECONDS - 60))
           done
@@ -232,7 +213,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: workspace-backup-s1-node-${{ matrix.node }}
+          name: workspace-backup-s1
           path: /tmp/workspace-backup.tar.zst
           retention-days: 1
 
@@ -244,18 +225,14 @@ jobs:
   session-2:
     needs: session-1
     if: ${{ !cancelled() }}
-    runs-on: ${{ inputs.runner_arch || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 360
-    strategy:
-      fail-fast: false
-      matrix:
-        node: ${{ fromJSON(inputs.nodes_json || '["1"]') }}
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Extreme Hardware, Storage, RAM & Network Optimization
+      - name: Auto-Tune Hardware, Storage, RAM & Network to Max Limit
         run: |
           sudo systemctl stop snapd snapd.socket apport fwupd ModemManager unattended-upgrades 2>/dev/null || true
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/share/swift /opt/hostedtoolcache/CodeQL || true
@@ -271,7 +248,7 @@ jobs:
             sudo swapon -p 100 /dev/zram0
           fi
           sudo apt-get update -qq
-          sudo apt-get install -y -qq zstd tmux ethtool libjemalloc2 > /dev/null
+          sudo apt-get install -y -qq zstd tmux ethtool libjemalloc2 aria2 jq > /dev/null
           JEMALLOC_PATH=$(find /usr/lib -name 'libjemalloc.so.2' 2>/dev/null | head -n 1)
           [ -n "$JEMALLOC_PATH" ] && echo "LD_PRELOAD=$JEMALLOC_PATH" | sudo tee -a /etc/environment > /dev/null
           printf "PYTHONUNBUFFERED=1\nPYTHONDONTWRITEBYTECODE=1\nPYTHONOPTIMIZE=1\nUV_THREADPOOL_SIZE=16\n" | sudo tee -a /etc/environment > /dev/null
@@ -348,7 +325,15 @@ jobs:
           sudo mkdir -p /home/Neotenet/workspace/ramdisk
           sudo mount -t tmpfs -o size=6G,mode=1777 tmpfs /home/Neotenet/workspace/ramdisk
           ln -sfn /mnt/scratch /home/Neotenet/workspace/scratch
-          echo "cd /home/Neotenet/workspace" | sudo tee -a /home/Neotenet/.bashrc > /dev/null
+          JEMALLOC_PATH=$(find /usr/lib -name 'libjemalloc.so.2' 2>/dev/null | head -n 1)
+          cat << EOF | sudo tee -a /home/Neotenet/.bashrc > /dev/null
+          export LD_PRELOAD="$JEMALLOC_PATH"
+          export PYTHONUNBUFFERED=1
+          export PYTHONDONTWRITEBYTECODE=1
+          export PYTHONOPTIMIZE=1
+          export UV_THREADPOOL_SIZE=16
+          cd /home/Neotenet/workspace
+          EOF
           sudo chown -R Neotenet:Neotenet /home/Neotenet/workspace /home/Neotenet/.bashrc /mnt/scratch
           sudo sed -i 's/PasswordAuthentication no/PasswordAuthentication yes/g' /etc/ssh/sshd_config || true
           echo "PasswordAuthentication yes" | sudo tee /etc/ssh/sshd_config.d/99-password-auth.conf > /dev/null
@@ -370,12 +355,10 @@ jobs:
         uses: actions/download-artifact@v4
         continue-on-error: true
         with:
-          name: workspace-backup-s1-node-${{ matrix.node }}
+          name: workspace-backup-s1
           path: /tmp/
 
       - name: Restore Workspace Data & Auto-Run run.sh
-        env:
-          NODE_ID: ${{ matrix.node }}
         run: |
           if [ -f /tmp/workspace-backup.tar.zst ]; then
             sudo tar -I 'zstd -d' -xf /tmp/workspace-backup.tar.zst -C /home/Neotenet/
@@ -387,7 +370,7 @@ jobs:
           if [ -f /home/Neotenet/workspace/run.sh ]; then
             sudo sed -i 's/\r$//' /home/Neotenet/workspace/run.sh
             sudo chmod +x /home/Neotenet/workspace/run.sh
-            sudo -u Neotenet tmux new-session -d -s bot "NODE_ID=$NODE_ID /usr/local/bin/run-bot bash -c 'cd /home/Neotenet/workspace && ./run.sh >> /home/Neotenet/workspace/run.log 2>&1'"
+            sudo -u Neotenet tmux new-session -d -s bot "bash -c 'source /home/Neotenet/.bashrc; cd /home/Neotenet/workspace; while true; do /usr/local/bin/run-bot ./run.sh >> /home/Neotenet/workspace/run.log 2>&1; sleep 2; done'"
             echo "Auto-started /home/Neotenet/workspace/run.sh inside tmux session 'bot'."
           fi
 
@@ -396,16 +379,18 @@ jobs:
           TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
         run: |
           curl -fsSL https://tailscale.com/install.sh | sh > /dev/null
-          sudo tailscale up --authkey="$TAILSCALE_AUTHKEY" --hostname="s2-n${{ matrix.node }}-${{ github.run_id }}" --accept-dns=false --ssh
+          sudo tailscale up --authkey="$TAILSCALE_AUTHKEY" --hostname="session2-run-${{ github.run_id }}" --accept-dns=false --ssh
           sleep 4
           TS_IP=$(tailscale ip -4)
-          echo "Session 2 | Node ${{ matrix.node }} IP: $TS_IP"
+          echo "=========================================="
+          echo "SSH Connection Details (Session 2):"
+          echo "IP: $TS_IP"
+          echo "SSH: ssh -o ConnectTimeout=10 -o ServerAliveInterval=15 -o StrictHostKeyChecking=no Neotenet@$TS_IP"
+          echo "=========================================="
 
-      - name: Keep Alive & Live Timer
-        env:
-          MINS_LIMIT: ${{ inputs.session_minutes || '345' }}
+      - name: Keep Alive & Live Timer (5h 52m)
         run: |
-          TOTAL_SECONDS=$((MINS_LIMIT * 60))
+          TOTAL_SECONDS=21120
           while [ $TOTAL_SECONDS -gt 0 ]; do
             if [ -f /tmp/skip_timer ]; then
               sudo rm -f /tmp/skip_timer
@@ -413,7 +398,7 @@ jobs:
             fi
             HOURS=$((TOTAL_SECONDS / 3600))
             MINS=$(((TOTAL_SECONDS % 3600) / 60))
-            echo "Session 2 (Node ${{ matrix.node }}) remaining: ${HOURS}h ${MINS}m"
+            echo "Session 2 remaining: ${HOURS}h ${MINS}m"
             sleep 60
             TOTAL_SECONDS=$((TOTAL_SECONDS - 60))
           done
@@ -434,7 +419,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: workspace-backup-s2-node-${{ matrix.node }}
+          name: workspace-backup-s2
           path: /tmp/workspace-backup.tar.zst
           retention-days: 1
 
@@ -446,18 +431,14 @@ jobs:
   session-3:
     needs: session-2
     if: ${{ !cancelled() }}
-    runs-on: ${{ inputs.runner_arch || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 360
-    strategy:
-      fail-fast: false
-      matrix:
-        node: ${{ fromJSON(inputs.nodes_json || '["1"]') }}
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Extreme Hardware, Storage, RAM & Network Optimization
+      - name: Auto-Tune Hardware, Storage, RAM & Network to Max Limit
         run: |
           sudo systemctl stop snapd snapd.socket apport fwupd ModemManager unattended-upgrades 2>/dev/null || true
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/share/swift /opt/hostedtoolcache/CodeQL || true
@@ -473,7 +454,7 @@ jobs:
             sudo swapon -p 100 /dev/zram0
           fi
           sudo apt-get update -qq
-          sudo apt-get install -y -qq zstd tmux ethtool libjemalloc2 > /dev/null
+          sudo apt-get install -y -qq zstd tmux ethtool libjemalloc2 aria2 jq > /dev/null
           JEMALLOC_PATH=$(find /usr/lib -name 'libjemalloc.so.2' 2>/dev/null | head -n 1)
           [ -n "$JEMALLOC_PATH" ] && echo "LD_PRELOAD=$JEMALLOC_PATH" | sudo tee -a /etc/environment > /dev/null
           printf "PYTHONUNBUFFERED=1\nPYTHONDONTWRITEBYTECODE=1\nPYTHONOPTIMIZE=1\nUV_THREADPOOL_SIZE=16\n" | sudo tee -a /etc/environment > /dev/null
@@ -550,7 +531,15 @@ jobs:
           sudo mkdir -p /home/Neotenet/workspace/ramdisk
           sudo mount -t tmpfs -o size=6G,mode=1777 tmpfs /home/Neotenet/workspace/ramdisk
           ln -sfn /mnt/scratch /home/Neotenet/workspace/scratch
-          echo "cd /home/Neotenet/workspace" | sudo tee -a /home/Neotenet/.bashrc > /dev/null
+          JEMALLOC_PATH=$(find /usr/lib -name 'libjemalloc.so.2' 2>/dev/null | head -n 1)
+          cat << EOF | sudo tee -a /home/Neotenet/.bashrc > /dev/null
+          export LD_PRELOAD="$JEMALLOC_PATH"
+          export PYTHONUNBUFFERED=1
+          export PYTHONDONTWRITEBYTECODE=1
+          export PYTHONOPTIMIZE=1
+          export UV_THREADPOOL_SIZE=16
+          cd /home/Neotenet/workspace
+          EOF
           sudo chown -R Neotenet:Neotenet /home/Neotenet/workspace /home/Neotenet/.bashrc /mnt/scratch
           sudo sed -i 's/PasswordAuthentication no/PasswordAuthentication yes/g' /etc/ssh/sshd_config || true
           echo "PasswordAuthentication yes" | sudo tee /etc/ssh/sshd_config.d/99-password-auth.conf > /dev/null
@@ -572,12 +561,10 @@ jobs:
         uses: actions/download-artifact@v4
         continue-on-error: true
         with:
-          name: workspace-backup-s2-node-${{ matrix.node }}
+          name: workspace-backup-s2
           path: /tmp/
 
       - name: Restore Workspace Data & Auto-Run run.sh
-        env:
-          NODE_ID: ${{ matrix.node }}
         run: |
           if [ -f /tmp/workspace-backup.tar.zst ]; then
             sudo tar -I 'zstd -d' -xf /tmp/workspace-backup.tar.zst -C /home/Neotenet/
@@ -589,7 +576,7 @@ jobs:
           if [ -f /home/Neotenet/workspace/run.sh ]; then
             sudo sed -i 's/\r$//' /home/Neotenet/workspace/run.sh
             sudo chmod +x /home/Neotenet/workspace/run.sh
-            sudo -u Neotenet tmux new-session -d -s bot "NODE_ID=$NODE_ID /usr/local/bin/run-bot bash -c 'cd /home/Neotenet/workspace && ./run.sh >> /home/Neotenet/workspace/run.log 2>&1'"
+            sudo -u Neotenet tmux new-session -d -s bot "bash -c 'source /home/Neotenet/.bashrc; cd /home/Neotenet/workspace; while true; do /usr/local/bin/run-bot ./run.sh >> /home/Neotenet/workspace/run.log 2>&1; sleep 2; done'"
             echo "Auto-started /home/Neotenet/workspace/run.sh inside tmux session 'bot'."
           fi
 
@@ -598,16 +585,18 @@ jobs:
           TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
         run: |
           curl -fsSL https://tailscale.com/install.sh | sh > /dev/null
-          sudo tailscale up --authkey="$TAILSCALE_AUTHKEY" --hostname="s3-n${{ matrix.node }}-${{ github.run_id }}" --accept-dns=false --ssh
+          sudo tailscale up --authkey="$TAILSCALE_AUTHKEY" --hostname="session3-run-${{ github.run_id }}" --accept-dns=false --ssh
           sleep 4
           TS_IP=$(tailscale ip -4)
-          echo "Session 3 | Node ${{ matrix.node }} IP: $TS_IP"
+          echo "=========================================="
+          echo "SSH Connection Details (Session 3):"
+          echo "IP: $TS_IP"
+          echo "SSH: ssh -o ConnectTimeout=10 -o ServerAliveInterval=15 -o StrictHostKeyChecking=no Neotenet@$TS_IP"
+          echo "=========================================="
 
-      - name: Keep Alive & Live Timer
-        env:
-          MINS_LIMIT: ${{ inputs.session_minutes || '345' }}
+      - name: Keep Alive & Live Timer (5h 52m)
         run: |
-          TOTAL_SECONDS=$((MINS_LIMIT * 60))
+          TOTAL_SECONDS=21120
           while [ $TOTAL_SECONDS -gt 0 ]; do
             if [ -f /tmp/skip_timer ]; then
               sudo rm -f /tmp/skip_timer
@@ -615,7 +604,7 @@ jobs:
             fi
             HOURS=$((TOTAL_SECONDS / 3600))
             MINS=$(((TOTAL_SECONDS % 3600) / 60))
-            echo "Session 3 (Node ${{ matrix.node }}) remaining: ${HOURS}h ${MINS}m"
+            echo "Session 3 remaining: ${HOURS}h ${MINS}m"
             sleep 60
             TOTAL_SECONDS=$((TOTAL_SECONDS - 60))
           done
@@ -636,7 +625,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: workspace-backup-s3-node-${{ matrix.node }}
+          name: workspace-backup-s3
           path: /tmp/workspace-backup.tar.zst
           retention-days: 1
 
@@ -648,18 +637,14 @@ jobs:
   session-4:
     needs: session-3
     if: ${{ !cancelled() }}
-    runs-on: ${{ inputs.runner_arch || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 360
-    strategy:
-      fail-fast: false
-      matrix:
-        node: ${{ fromJSON(inputs.nodes_json || '["1"]') }}
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Extreme Hardware, Storage, RAM & Network Optimization
+      - name: Auto-Tune Hardware, Storage, RAM & Network to Max Limit
         run: |
           sudo systemctl stop snapd snapd.socket apport fwupd ModemManager unattended-upgrades 2>/dev/null || true
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/share/swift /opt/hostedtoolcache/CodeQL || true
@@ -675,7 +660,7 @@ jobs:
             sudo swapon -p 100 /dev/zram0
           fi
           sudo apt-get update -qq
-          sudo apt-get install -y -qq zstd tmux ethtool libjemalloc2 > /dev/null
+          sudo apt-get install -y -qq zstd tmux ethtool libjemalloc2 aria2 jq > /dev/null
           JEMALLOC_PATH=$(find /usr/lib -name 'libjemalloc.so.2' 2>/dev/null | head -n 1)
           [ -n "$JEMALLOC_PATH" ] && echo "LD_PRELOAD=$JEMALLOC_PATH" | sudo tee -a /etc/environment > /dev/null
           printf "PYTHONUNBUFFERED=1\nPYTHONDONTWRITEBYTECODE=1\nPYTHONOPTIMIZE=1\nUV_THREADPOOL_SIZE=16\n" | sudo tee -a /etc/environment > /dev/null
@@ -752,7 +737,15 @@ jobs:
           sudo mkdir -p /home/Neotenet/workspace/ramdisk
           sudo mount -t tmpfs -o size=6G,mode=1777 tmpfs /home/Neotenet/workspace/ramdisk
           ln -sfn /mnt/scratch /home/Neotenet/workspace/scratch
-          echo "cd /home/Neotenet/workspace" | sudo tee -a /home/Neotenet/.bashrc > /dev/null
+          JEMALLOC_PATH=$(find /usr/lib -name 'libjemalloc.so.2' 2>/dev/null | head -n 1)
+          cat << EOF | sudo tee -a /home/Neotenet/.bashrc > /dev/null
+          export LD_PRELOAD="$JEMALLOC_PATH"
+          export PYTHONUNBUFFERED=1
+          export PYTHONDONTWRITEBYTECODE=1
+          export PYTHONOPTIMIZE=1
+          export UV_THREADPOOL_SIZE=16
+          cd /home/Neotenet/workspace
+          EOF
           sudo chown -R Neotenet:Neotenet /home/Neotenet/workspace /home/Neotenet/.bashrc /mnt/scratch
           sudo sed -i 's/PasswordAuthentication no/PasswordAuthentication yes/g' /etc/ssh/sshd_config || true
           echo "PasswordAuthentication yes" | sudo tee /etc/ssh/sshd_config.d/99-password-auth.conf > /dev/null
@@ -774,12 +767,10 @@ jobs:
         uses: actions/download-artifact@v4
         continue-on-error: true
         with:
-          name: workspace-backup-s3-node-${{ matrix.node }}
+          name: workspace-backup-s3
           path: /tmp/
 
       - name: Restore Workspace Data & Auto-Run run.sh
-        env:
-          NODE_ID: ${{ matrix.node }}
         run: |
           if [ -f /tmp/workspace-backup.tar.zst ]; then
             sudo tar -I 'zstd -d' -xf /tmp/workspace-backup.tar.zst -C /home/Neotenet/
@@ -791,7 +782,7 @@ jobs:
           if [ -f /home/Neotenet/workspace/run.sh ]; then
             sudo sed -i 's/\r$//' /home/Neotenet/workspace/run.sh
             sudo chmod +x /home/Neotenet/workspace/run.sh
-            sudo -u Neotenet tmux new-session -d -s bot "NODE_ID=$NODE_ID /usr/local/bin/run-bot bash -c 'cd /home/Neotenet/workspace && ./run.sh >> /home/Neotenet/workspace/run.log 2>&1'"
+            sudo -u Neotenet tmux new-session -d -s bot "bash -c 'source /home/Neotenet/.bashrc; cd /home/Neotenet/workspace; while true; do /usr/local/bin/run-bot ./run.sh >> /home/Neotenet/workspace/run.log 2>&1; sleep 2; done'"
             echo "Auto-started /home/Neotenet/workspace/run.sh inside tmux session 'bot'."
           fi
 
@@ -800,16 +791,18 @@ jobs:
           TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
         run: |
           curl -fsSL https://tailscale.com/install.sh | sh > /dev/null
-          sudo tailscale up --authkey="$TAILSCALE_AUTHKEY" --hostname="s4-n${{ matrix.node }}-${{ github.run_id }}" --accept-dns=false --ssh
+          sudo tailscale up --authkey="$TAILSCALE_AUTHKEY" --hostname="session4-run-${{ github.run_id }}" --accept-dns=false --ssh
           sleep 4
           TS_IP=$(tailscale ip -4)
-          echo "Session 4 | Node ${{ matrix.node }} IP: $TS_IP"
+          echo "=========================================="
+          echo "SSH Connection Details (Session 4):"
+          echo "IP: $TS_IP"
+          echo "SSH: ssh -o ConnectTimeout=10 -o ServerAliveInterval=15 -o StrictHostKeyChecking=no Neotenet@$TS_IP"
+          echo "=========================================="
 
-      - name: Keep Alive & Live Timer
-        env:
-          MINS_LIMIT: ${{ inputs.session_minutes || '345' }}
+      - name: Keep Alive & Live Timer (5h 52m)
         run: |
-          TOTAL_SECONDS=$((MINS_LIMIT * 60))
+          TOTAL_SECONDS=21120
           while [ $TOTAL_SECONDS -gt 0 ]; do
             if [ -f /tmp/skip_timer ]; then
               sudo rm -f /tmp/skip_timer
@@ -817,7 +810,7 @@ jobs:
             fi
             HOURS=$((TOTAL_SECONDS / 3600))
             MINS=$(((TOTAL_SECONDS % 3600) / 60))
-            echo "Session 4 (Node ${{ matrix.node }}) remaining: ${HOURS}h ${MINS}m"
+            echo "Session 4 remaining: ${HOURS}h ${MINS}m"
             sleep 60
             TOTAL_SECONDS=$((TOTAL_SECONDS - 60))
           done
@@ -838,7 +831,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: workspace-backup-s4-node-${{ matrix.node }}
+          name: workspace-backup-s4
           path: /tmp/workspace-backup.tar.zst
           retention-days: 1
 
@@ -850,18 +843,14 @@ jobs:
   session-5:
     needs: session-4
     if: ${{ !cancelled() }}
-    runs-on: ${{ inputs.runner_arch || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 360
-    strategy:
-      fail-fast: false
-      matrix:
-        node: ${{ fromJSON(inputs.nodes_json || '["1"]') }}
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Extreme Hardware, Storage, RAM & Network Optimization
+      - name: Auto-Tune Hardware, Storage, RAM & Network to Max Limit
         run: |
           sudo systemctl stop snapd snapd.socket apport fwupd ModemManager unattended-upgrades 2>/dev/null || true
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/share/swift /opt/hostedtoolcache/CodeQL || true
@@ -877,7 +866,7 @@ jobs:
             sudo swapon -p 100 /dev/zram0
           fi
           sudo apt-get update -qq
-          sudo apt-get install -y -qq zstd tmux ethtool libjemalloc2 > /dev/null
+          sudo apt-get install -y -qq zstd tmux ethtool libjemalloc2 aria2 jq > /dev/null
           JEMALLOC_PATH=$(find /usr/lib -name 'libjemalloc.so.2' 2>/dev/null | head -n 1)
           [ -n "$JEMALLOC_PATH" ] && echo "LD_PRELOAD=$JEMALLOC_PATH" | sudo tee -a /etc/environment > /dev/null
           printf "PYTHONUNBUFFERED=1\nPYTHONDONTWRITEBYTECODE=1\nPYTHONOPTIMIZE=1\nUV_THREADPOOL_SIZE=16\n" | sudo tee -a /etc/environment > /dev/null
@@ -954,7 +943,15 @@ jobs:
           sudo mkdir -p /home/Neotenet/workspace/ramdisk
           sudo mount -t tmpfs -o size=6G,mode=1777 tmpfs /home/Neotenet/workspace/ramdisk
           ln -sfn /mnt/scratch /home/Neotenet/workspace/scratch
-          echo "cd /home/Neotenet/workspace" | sudo tee -a /home/Neotenet/.bashrc > /dev/null
+          JEMALLOC_PATH=$(find /usr/lib -name 'libjemalloc.so.2' 2>/dev/null | head -n 1)
+          cat << EOF | sudo tee -a /home/Neotenet/.bashrc > /dev/null
+          export LD_PRELOAD="$JEMALLOC_PATH"
+          export PYTHONUNBUFFERED=1
+          export PYTHONDONTWRITEBYTECODE=1
+          export PYTHONOPTIMIZE=1
+          export UV_THREADPOOL_SIZE=16
+          cd /home/Neotenet/workspace
+          EOF
           sudo chown -R Neotenet:Neotenet /home/Neotenet/workspace /home/Neotenet/.bashrc /mnt/scratch
           sudo sed -i 's/PasswordAuthentication no/PasswordAuthentication yes/g' /etc/ssh/sshd_config || true
           echo "PasswordAuthentication yes" | sudo tee /etc/ssh/sshd_config.d/99-password-auth.conf > /dev/null
@@ -976,12 +973,10 @@ jobs:
         uses: actions/download-artifact@v4
         continue-on-error: true
         with:
-          name: workspace-backup-s4-node-${{ matrix.node }}
+          name: workspace-backup-s4
           path: /tmp/
 
       - name: Restore Workspace Data & Auto-Run run.sh
-        env:
-          NODE_ID: ${{ matrix.node }}
         run: |
           if [ -f /tmp/workspace-backup.tar.zst ]; then
             sudo tar -I 'zstd -d' -xf /tmp/workspace-backup.tar.zst -C /home/Neotenet/
@@ -993,7 +988,7 @@ jobs:
           if [ -f /home/Neotenet/workspace/run.sh ]; then
             sudo sed -i 's/\r$//' /home/Neotenet/workspace/run.sh
             sudo chmod +x /home/Neotenet/workspace/run.sh
-            sudo -u Neotenet tmux new-session -d -s bot "NODE_ID=$NODE_ID /usr/local/bin/run-bot bash -c 'cd /home/Neotenet/workspace && ./run.sh >> /home/Neotenet/workspace/run.log 2>&1'"
+            sudo -u Neotenet tmux new-session -d -s bot "bash -c 'source /home/Neotenet/.bashrc; cd /home/Neotenet/workspace; while true; do /usr/local/bin/run-bot ./run.sh >> /home/Neotenet/workspace/run.log 2>&1; sleep 2; done'"
             echo "Auto-started /home/Neotenet/workspace/run.sh inside tmux session 'bot'."
           fi
 
@@ -1002,16 +997,18 @@ jobs:
           TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
         run: |
           curl -fsSL https://tailscale.com/install.sh | sh > /dev/null
-          sudo tailscale up --authkey="$TAILSCALE_AUTHKEY" --hostname="s5-n${{ matrix.node }}-${{ github.run_id }}" --accept-dns=false --ssh
+          sudo tailscale up --authkey="$TAILSCALE_AUTHKEY" --hostname="session5-run-${{ github.run_id }}" --accept-dns=false --ssh
           sleep 4
           TS_IP=$(tailscale ip -4)
-          echo "Session 5 | Node ${{ matrix.node }} IP: $TS_IP"
+          echo "=========================================="
+          echo "SSH Connection Details (Session 5):"
+          echo "IP: $TS_IP"
+          echo "SSH: ssh -o ConnectTimeout=10 -o ServerAliveInterval=15 -o StrictHostKeyChecking=no Neotenet@$TS_IP"
+          echo "=========================================="
 
-      - name: Keep Alive & Live Timer
-        env:
-          MINS_LIMIT: ${{ inputs.session_minutes || '345' }}
+      - name: Keep Alive & Live Timer (5h 52m)
         run: |
-          TOTAL_SECONDS=$((MINS_LIMIT * 60))
+          TOTAL_SECONDS=21120
           while [ $TOTAL_SECONDS -gt 0 ]; do
             if [ -f /tmp/skip_timer ]; then
               sudo rm -f /tmp/skip_timer
@@ -1019,7 +1016,7 @@ jobs:
             fi
             HOURS=$((TOTAL_SECONDS / 3600))
             MINS=$(((TOTAL_SECONDS % 3600) / 60))
-            echo "Session 5 (Node ${{ matrix.node }}) remaining: ${HOURS}h ${MINS}m"
+            echo "Session 5 remaining: ${HOURS}h ${MINS}m"
             sleep 60
             TOTAL_SECONDS=$((TOTAL_SECONDS - 60))
           done
@@ -1040,7 +1037,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: workspace-backup-s5-node-${{ matrix.node }}
+          name: workspace-backup-s5
           path: /tmp/workspace-backup.tar.zst
           retention-days: 1
 
@@ -1052,18 +1049,14 @@ jobs:
   session-6:
     needs: session-5
     if: ${{ !cancelled() }}
-    runs-on: ${{ inputs.runner_arch || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 360
-    strategy:
-      fail-fast: false
-      matrix:
-        node: ${{ fromJSON(inputs.nodes_json || '["1"]') }}
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Extreme Hardware, Storage, RAM & Network Optimization
+      - name: Auto-Tune Hardware, Storage, RAM & Network to Max Limit
         run: |
           sudo systemctl stop snapd snapd.socket apport fwupd ModemManager unattended-upgrades 2>/dev/null || true
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /usr/share/swift /opt/hostedtoolcache/CodeQL || true
@@ -1079,7 +1072,7 @@ jobs:
             sudo swapon -p 100 /dev/zram0
           fi
           sudo apt-get update -qq
-          sudo apt-get install -y -qq zstd tmux ethtool libjemalloc2 > /dev/null
+          sudo apt-get install -y -qq zstd tmux ethtool libjemalloc2 aria2 jq > /dev/null
           JEMALLOC_PATH=$(find /usr/lib -name 'libjemalloc.so.2' 2>/dev/null | head -n 1)
           [ -n "$JEMALLOC_PATH" ] && echo "LD_PRELOAD=$JEMALLOC_PATH" | sudo tee -a /etc/environment > /dev/null
           printf "PYTHONUNBUFFERED=1\nPYTHONDONTWRITEBYTECODE=1\nPYTHONOPTIMIZE=1\nUV_THREADPOOL_SIZE=16\n" | sudo tee -a /etc/environment > /dev/null
@@ -1156,7 +1149,15 @@ jobs:
           sudo mkdir -p /home/Neotenet/workspace/ramdisk
           sudo mount -t tmpfs -o size=6G,mode=1777 tmpfs /home/Neotenet/workspace/ramdisk
           ln -sfn /mnt/scratch /home/Neotenet/workspace/scratch
-          echo "cd /home/Neotenet/workspace" | sudo tee -a /home/Neotenet/.bashrc > /dev/null
+          JEMALLOC_PATH=$(find /usr/lib -name 'libjemalloc.so.2' 2>/dev/null | head -n 1)
+          cat << EOF | sudo tee -a /home/Neotenet/.bashrc > /dev/null
+          export LD_PRELOAD="$JEMALLOC_PATH"
+          export PYTHONUNBUFFERED=1
+          export PYTHONDONTWRITEBYTECODE=1
+          export PYTHONOPTIMIZE=1
+          export UV_THREADPOOL_SIZE=16
+          cd /home/Neotenet/workspace
+          EOF
           sudo chown -R Neotenet:Neotenet /home/Neotenet/workspace /home/Neotenet/.bashrc /mnt/scratch
           sudo sed -i 's/PasswordAuthentication no/PasswordAuthentication yes/g' /etc/ssh/sshd_config || true
           echo "PasswordAuthentication yes" | sudo tee /etc/ssh/sshd_config.d/99-password-auth.conf > /dev/null
@@ -1178,12 +1179,10 @@ jobs:
         uses: actions/download-artifact@v4
         continue-on-error: true
         with:
-          name: workspace-backup-s5-node-${{ matrix.node }}
+          name: workspace-backup-s5
           path: /tmp/
 
       - name: Restore Workspace Data & Auto-Run run.sh
-        env:
-          NODE_ID: ${{ matrix.node }}
         run: |
           if [ -f /tmp/workspace-backup.tar.zst ]; then
             sudo tar -I 'zstd -d' -xf /tmp/workspace-backup.tar.zst -C /home/Neotenet/
@@ -1195,7 +1194,7 @@ jobs:
           if [ -f /home/Neotenet/workspace/run.sh ]; then
             sudo sed -i 's/\r$//' /home/Neotenet/workspace/run.sh
             sudo chmod +x /home/Neotenet/workspace/run.sh
-            sudo -u Neotenet tmux new-session -d -s bot "NODE_ID=$NODE_ID /usr/local/bin/run-bot bash -c 'cd /home/Neotenet/workspace && ./run.sh >> /home/Neotenet/workspace/run.log 2>&1'"
+            sudo -u Neotenet tmux new-session -d -s bot "bash -c 'source /home/Neotenet/.bashrc; cd /home/Neotenet/workspace; while true; do /usr/local/bin/run-bot ./run.sh >> /home/Neotenet/workspace/run.log 2>&1; sleep 2; done'"
             echo "Auto-started /home/Neotenet/workspace/run.sh inside tmux session 'bot'."
           fi
 
@@ -1204,16 +1203,18 @@ jobs:
           TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
         run: |
           curl -fsSL https://tailscale.com/install.sh | sh > /dev/null
-          sudo tailscale up --authkey="$TAILSCALE_AUTHKEY" --hostname="s6-n${{ matrix.node }}-${{ github.run_id }}" --accept-dns=false --ssh
+          sudo tailscale up --authkey="$TAILSCALE_AUTHKEY" --hostname="session6-run-${{ github.run_id }}" --accept-dns=false --ssh
           sleep 4
           TS_IP=$(tailscale ip -4)
-          echo "Session 6 | Node ${{ matrix.node }} IP: $TS_IP"
+          echo "=========================================="
+          echo "SSH Connection Details (Session 6):"
+          echo "IP: $TS_IP"
+          echo "SSH: ssh -o ConnectTimeout=10 -o ServerAliveInterval=15 -o StrictHostKeyChecking=no Neotenet@$TS_IP"
+          echo "=========================================="
 
-      - name: Keep Alive & Live Timer
-        env:
-          MINS_LIMIT: ${{ inputs.session_minutes || '350' }}
+      - name: Keep Alive & Live Timer (5h 52m)
         run: |
-          TOTAL_SECONDS=$((MINS_LIMIT * 60))
+          TOTAL_SECONDS=21120
           while [ $TOTAL_SECONDS -gt 0 ]; do
             if [ -f /tmp/skip_timer ]; then
               sudo rm -f /tmp/skip_timer
@@ -1221,7 +1222,7 @@ jobs:
             fi
             HOURS=$((TOTAL_SECONDS / 3600))
             MINS=$(((TOTAL_SECONDS % 3600) / 60))
-            echo "Session 6 (Node ${{ matrix.node }}) remaining: ${HOURS}h ${MINS}m"
+            echo "Session 6 remaining: ${HOURS}h ${MINS}m"
             sleep 60
             TOTAL_SECONDS=$((TOTAL_SECONDS - 60))
           done
@@ -1242,7 +1243,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: workspace-backup-s6-node-${{ matrix.node }}
+          name: workspace-backup-s6
           path: /tmp/workspace-backup.tar.zst
           retention-days: 1
 
